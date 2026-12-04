@@ -12,8 +12,6 @@ L.Icon.Default.mergeOptions({
 });
 
 const MANGALORE_CENTER = [12.8698, 74.843];
-const MAPTILER_API_KEY = import.meta.env.VITE_MAPTILER_API_KEY;
-const isMapTilerConfigured = Boolean(MAPTILER_API_KEY) && !MAPTILER_API_KEY.includes('your-');
 
 const PRIORITY_COLORS = {
   emergency: '#b91c1c',
@@ -56,39 +54,21 @@ export default function MapPicker({
   const [tileError, setTileError] = useState(false);
   const center = selectedPosition ? [selectedPosition.lat, selectedPosition.lng] : MANGALORE_CENTER;
 
-  if (!isMapTilerConfigured) {
-    return (
-      <div
-        style={height ? { height } : undefined}
-        className={`flex flex-col items-center justify-center rounded-xl border border-amber-500/40 bg-[#071c12] p-6 text-center ${
-          height ? '' : heightClass
-        }`}
-      >
-        <AlertTriangle className="h-8 w-8 text-amber-400" />
-        <p className="mt-2 text-sm font-semibold text-white">Map Tile Provider Key Not Configured</p>
-        <p className="mt-1 max-w-md text-xs text-emerald-200/80">
-          To prevent OpenStreetMap 403 tile blocking, configure <code>VITE_MAPTILER_API_KEY</code> in your environment variables and rebuild.
-        </p>
-      </div>
-    );
-  }
-
   return (
     <div className="relative overflow-hidden rounded-xl border border-emerald-800/70 bg-[#071c12]">
       {tileError && (
         <div className="flex items-center gap-2 border-b border-red-500/40 bg-red-950/80 px-4 py-2 text-xs text-red-200">
           <AlertTriangle className="h-4 w-4 shrink-0 text-red-400" />
-          <span>Map tiles failed to load. Please verify your MapTiler API key and network connection.</span>
+          <span>OpenStreetMap tiles failed to load. Please check your network connection or try again shortly.</span>
         </div>
       )}
 
       <div style={height ? { height } : undefined} className={`w-full ${height ? '' : heightClass}`}>
         <MapContainer center={center} zoom={14} className="h-full w-full">
           <TileLayer
-            attribution='&copy; <a href="https://www.maptiler.com/copyright/">MapTiler</a> &copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
-            url={`https://api.maptiler.com/maps/streets-v2/{z}/{x}/{y}.png?key=${MAPTILER_API_KEY}`}
-            tileSize={512}
-            zoomOffset={-1}
+            attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+            url="https://tile.openstreetmap.org/{z}/{x}/{y}.png"
+            maxZoom={19}
             eventHandlers={{
               tileerror: () => setTileError(true),
               load: () => setTileError(false),

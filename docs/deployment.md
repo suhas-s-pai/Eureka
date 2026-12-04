@@ -28,4 +28,3 @@ Express serves the React production build (`client/dist`) and handles all `/api/
   - `VITE_API_BASE_URL=/api` *(Used at build time for same-domain API requests)*
   - `VITE_SUPABASE_URL=...` *(Used at build time)*
   - `VITE_SUPABASE_ANON_KEY=...` *(Used at build time — anon key only, never service-role)*
-  - `VITE_MAPTILER_API_KEY=...` *(Required at build time for MapTiler Leaflet map tiles)*
