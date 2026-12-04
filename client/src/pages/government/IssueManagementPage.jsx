@@ -246,11 +246,28 @@ export default function IssueManagementPage() {
 
             <div className="mt-4 space-y-4 text-sm">
               <p className="text-stone-700">{detail.issue.description}</p>
-              <div className="grid gap-3 rounded-lg bg-stone-50 p-3 text-xs sm:grid-cols-3">
+              <div className="grid gap-3 rounded-lg border border-emerald-800/60 bg-[#071c12] p-3 text-xs sm:grid-cols-3">
                 <div><strong>Department:</strong> {detail.issue.department?.name || 'Unassigned'}</div>
                 <div><strong>Jurisdiction:</strong> {detail.issue.jurisdiction?.name || '—'}</div>
                 <div><strong>Risk / Confidence:</strong> {detail.issue.risk_score} / {detail.issue.evidence_confidence}%</div>
+                <div><strong>Address:</strong> {detail.issue.address || detail.issue.locality || 'Mangalore'}</div>
+                <div><strong>Coordinates:</strong> {detail.issue.latitude}, {detail.issue.longitude}</div>
+                <div><strong>GPS Accuracy:</strong> {detail.issue.gps_accuracy_meters != null ? `±${detail.issue.gps_accuracy_meters}m` : '—'}</div>
+                <div><strong>Reported At:</strong> {new Date(detail.issue.first_reported_at).toLocaleString()}</div>
               </div>
+
+              {detail.issue.media?.length > 0 && (
+                <div>
+                  <h4 className="mb-2 text-xs font-semibold uppercase text-emerald-300/75">
+                    Submitted Evidence Photographs ({detail.issue.media.length})
+                  </h4>
+                  <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+                    {detail.issue.media.map((m) => (
+                      <img key={m.id} src={m.public_url} alt={m.file_name} className="h-28 w-full rounded-lg object-cover" />
+                    ))}
+                  </div>
+                </div>
+              )}
 
               {detail.linked_reports?.length > 0 && (
                 <div>

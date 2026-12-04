@@ -16,6 +16,10 @@ export const createReportSchema = z.object({
   address: z.string().max(300).optional().nullable(),
   locality: z.string().max(120).optional().nullable(),
   ward: z.string().max(60).optional().nullable(),
+  gps_accuracy_meters: z.coerce.number().min(0).max(50000).optional().nullable(),
+  location_captured_at: z.string().optional().nullable(),
+  location_permission_status: z.string().max(40).optional().nullable(),
+  evidence_capture_method: z.string().max(40).optional().nullable(),
 });
 
 export const validationVoteSchema = z.object({

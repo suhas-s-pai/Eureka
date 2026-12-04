@@ -177,7 +177,11 @@ export default function NearbyIssuesPage({ WrapperComponent = CitizenShell }) {
         {/* Issue List */}
         <div className="grid gap-4 md:grid-cols-2">
           {loading ? (
-            <p className="text-sm text-stone-500">Loading issues...</p>
+            <p className="text-sm text-emerald-200/70">Loading nearby issues...</p>
+          ) : issues.length === 0 ? (
+            <div className="card col-span-full p-8 text-center text-sm text-emerald-200/75">
+              No infrastructure issues match the selected filters in Mangalore right now.
+            </div>
           ) : (
             issues.map((issue) => (
               <div

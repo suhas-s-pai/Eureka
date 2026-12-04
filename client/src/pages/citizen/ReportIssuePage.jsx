@@ -1,17 +1,16 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useForm } from 'react-hook-form';
 import {
-  Crosshair,
-  Upload,
+  Camera,
   CheckCircle2,
   AlertTriangle,
   Send,
   BrainCircuit,
-  X,
+  RotateCcw,
   MapPin,
-  Camera,
-  FileText,
-  Layers,
+  RefreshCw,
+  X,
+  ShieldCheck,
 } from 'lucide-react';
 import CitizenShell from './CitizenShell';
 import MapPicker from '../../components/MapPicker';
@@ -22,11 +21,23 @@ import { PriorityBadge } from '../../components/StatusBadge';
 export default function ReportIssuePage() {
   const toast = useToast();
   const [categories, setCategories] = useState([]);
-  const [position, setPosition] = useState({ lat: 12.8698, lng: 74.843 });
-  const [files, setFiles] = useState([]);
-  const [previews, setPreviews] = useState([]);
+  const [catError, setCatError] = useState(null);
+
+  // GPS-first + Live Camera state
+  const [phase, setPhase] = useState('idle'); // 'idle' | 'requesting_gps' | 'gps_error' | 'requesting_camera' | 'camera_open' | 'captured_preview' | 'confirmed' | 'camera_error'
+  const [gpsData, setGpsData] = useState(null); // { lat, lng, accuracy, capturedAt, permissionStatus }
+  const [gpsError, setGpsError] = useState(null);
+  const [cameraError, setCameraError] = useState(null);
+  const [capturedFile, setCapturedFile] = useState(null);
+  const [previewUrl, setPreviewUrl] = useState(null);
+  const [geocodedAddress, setGeocodedAddress] = useState('');
+  const [geocodedLocality, setGeocodedLocality] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [result, setResult] = useState(null);
+
+  const videoRef = useRef(null);
+  const canvasRef = useRef(null);
+  const streamRef = useRef(null);
 
   const {
     register,
@@ -40,85 +51,241 @@ export default function ReportIssuePage() {
       title: '',
       category_id: '',
       severity_observation: 'moderate',
-      locality: 'Hampankatta',
     },
   });
 
   const selectedCategoryId = watch('category_id');
 
+  const stopCameraTracks = () => {
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((track) => track.stop());
+      streamRef.current = null;
+    }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+  };
+
   useEffect(() => {
     api
       .get('/reference/categories')
-      .then((res) => setCategories(res.data.data.categories || []))
-      .catch(() => toast.error('Could not load infrastructure categories'));
+      .then((res) => {
+        setCategories(res.data.data.categories || []);
+        setCatError(null);
+      })
+      .catch((err) => {
+        setCatError(err.message || 'Could not load infrastructure categories');
+        toast.error(err.message || 'Could not load infrastructure categories');
+      });
+
+    return () => {
+      stopCameraTracks();
+      if (previewUrl) URL.revokeObjectURL(previewUrl);
+    };
   }, []);
 
+  // Attach MediaStream to <video> whenever camera_open becomes active
   useEffect(() => {
-    return () => {
-      previews.forEach((url) => URL.revokeObjectURL(url));
-    };
-  }, [previews]);
+    if (phase === 'camera_open' && videoRef.current && streamRef.current) {
+      videoRef.current.srcObject = streamRef.current;
+      videoRef.current.play().catch(() => {});
+    }
+  }, [phase]);
 
-  const captureGPS = () => {
-    if (!navigator.geolocation) {
-      toast.warning('Geolocation is not supported by your browser. Please click on the map.');
+  const reverseGeocode = async (lat, lng) => {
+    try {
+      const { data } = await api.get(`/reference/reverse-geocode?lat=${lat}&lng=${lng}`);
+      setGeocodedAddress(data.data.address || `Lat ${lat.toFixed(5)}, Lng ${lng.toFixed(5)}`);
+      setGeocodedLocality(data.data.locality || 'Mangalore');
+    } catch {
+      setGeocodedAddress(`Lat ${lat.toFixed(5)}, Lng ${lng.toFixed(5)}`);
+      setGeocodedLocality('Mangalore');
+    }
+  };
+
+  const openLiveCamera = async () => {
+    if (!window.isSecureContext) {
+      setCameraError('Live camera and GPS require a secure HTTPS connection.');
+      setPhase('camera_error');
       return;
     }
+
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      setCameraError('Your browser does not support live camera capture.');
+      setPhase('camera_error');
+      return;
+    }
+
+    setPhase('requesting_camera');
+    setCameraError(null);
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          facingMode: { ideal: 'environment' },
+          width: { ideal: 1280 },
+          height: { ideal: 720 },
+        },
+        audio: false,
+      });
+      streamRef.current = stream;
+      setPhase('camera_open');
+    } catch (err) {
+      stopCameraTracks();
+      if (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError') {
+        setCameraError('Camera permission was denied. Please allow camera access in your browser settings and retry.');
+      } else if (err.name === 'NotFoundError' || err.name === 'DevicesNotFoundError') {
+        setCameraError('No camera device was found on this device.');
+      } else if (err.name === 'NotReadableError') {
+        setCameraError('Camera is currently in use by another application.');
+      } else {
+        setCameraError(err.message || 'Unable to access live camera.');
+      }
+      setPhase('camera_error');
+    }
+  };
+
+  // Step 1: Request GPS FIRST, only open camera after GPS succeeds
+  const startLocationAndCameraFlow = async () => {
+    setGpsError(null);
+    setCameraError(null);
+
+    if (!window.isSecureContext) {
+      setGpsError('Location and camera access require HTTPS.');
+      setPhase('gps_error');
+      return;
+    }
+
+    if (!navigator.geolocation) {
+      setGpsError('Geolocation is not supported by your browser.');
+      setPhase('gps_error');
+      return;
+    }
+
+    setPhase('requesting_gps');
+
+    let permStatus = 'granted';
+    try {
+      if (navigator.permissions?.query) {
+        const p = await navigator.permissions.query({ name: 'geolocation' });
+        permStatus = p.state;
+      }
+    } catch {
+      // Ignore Permissions API unavailability
+    }
+
     navigator.geolocation.getCurrentPosition(
-      (pos) => {
+      async (pos) => {
         const lat = Number(pos.coords.latitude.toFixed(6));
         const lng = Number(pos.coords.longitude.toFixed(6));
-        setPosition({ lat, lng });
-        toast.success(`GPS captured: ${lat}, ${lng}`);
+        const accuracy = Math.round(pos.coords.accuracy || 0);
+        const capturedAt = new Date().toISOString();
+
+        setGpsData({
+          lat,
+          lng,
+          accuracy,
+          capturedAt,
+          permissionStatus: permStatus,
+        });
+
+        reverseGeocode(lat, lng);
+        await openLiveCamera();
       },
-      () => toast.warning('Location permission denied. Click on the map to pin the location.')
+      (err) => {
+        if (err.code === 1) {
+          setGpsError(
+            'Location permission was denied. Location is required to verify where the issue exists. Please enable Location access in your browser/site settings (lock icon → Site Settings → Location → Allow) and click Retry.'
+          );
+        } else if (err.code === 2) {
+          setGpsError('GPS position is currently unavailable. Move to an open area or enable device location services and retry.');
+        } else {
+          setGpsError('Location request timed out. Please retry.');
+        }
+        setPhase('gps_error');
+      },
+      {
+        enableHighAccuracy: true,
+        timeout: 15000,
+        maximumAge: 0,
+      }
     );
   };
 
-  const handleFileChange = (e) => {
-    const selected = Array.from(e.target.files || []);
-    const valid = [];
-    for (const f of selected) {
-      if (!['image/jpeg', 'image/png', 'image/webp'].includes(f.type)) {
-        toast.error(`${f.name}: Only JPEG, PNG, or WEBP allowed.`);
-        continue;
-      }
-      if (f.size > 5 * 1024 * 1024) {
-        toast.error(`${f.name}: Exceeds 5MB limit.`);
-        continue;
-      }
-      valid.push(f);
-    }
-    const merged = [...files, ...valid].slice(0, 5);
-    previews.forEach((url) => URL.revokeObjectURL(url));
-    setFiles(merged);
-    setPreviews(merged.map((f) => URL.createObjectURL(f)));
+  const capturePhoto = () => {
+    const video = videoRef.current;
+    const canvas = canvasRef.current;
+    if (!video || !canvas) return;
+
+    const width = video.videoWidth || 1280;
+    const height = video.videoHeight || 720;
+    canvas.width = width;
+    canvas.height = height;
+
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(video, 0, 0, width, height);
+
+    canvas.toBlob(
+      (blob) => {
+        if (!blob) {
+          toast.error('Failed to capture photo from camera stream.');
+          return;
+        }
+        const file = new File([blob], `kudlanirmaan-capture-${Date.now()}.jpg`, {
+          type: 'image/jpeg',
+        });
+        if (previewUrl) URL.revokeObjectURL(previewUrl);
+        const url = URL.createObjectURL(blob);
+        setCapturedFile(file);
+        setPreviewUrl(url);
+        stopCameraTracks();
+        setPhase('captured_preview');
+      },
+      'image/jpeg',
+      0.88
+    );
   };
 
-  const removeFile = (idx) => {
-    URL.revokeObjectURL(previews[idx]);
-    setFiles((prev) => prev.filter((_, i) => i !== idx));
-    setPreviews((prev) => prev.filter((_, i) => i !== idx));
+  const handleRetake = async () => {
+    if (previewUrl) URL.revokeObjectURL(previewUrl);
+    setCapturedFile(null);
+    setPreviewUrl(null);
+    await openLiveCamera();
+  };
+
+  const handleCloseCamera = () => {
+    stopCameraTracks();
+    setPhase(capturedFile ? 'confirmed' : 'idle');
   };
 
   const onSubmit = async (values) => {
+    if (!gpsData) {
+      toast.error('Verified GPS location is required before submitting.');
+      return;
+    }
+    if (!capturedFile) {
+      toast.error('Please capture a live photograph of the issue first.');
+      return;
+    }
+
     setSubmitting(true);
     try {
       const formData = new FormData();
-      if (values.title) formData.append('title', values.title);
+      formData.append('title', values.title);
       formData.append('category_id', values.category_id);
       formData.append('description', values.description);
       formData.append('severity_observation', values.severity_observation);
-      formData.append('latitude', String(position.lat));
-      formData.append('longitude', String(position.lng));
-      if (values.address) formData.append('address', values.address);
-      if (values.locality) formData.append('locality', values.locality);
+      formData.append('latitude', String(gpsData.lat));
+      formData.append('longitude', String(gpsData.lng));
+      formData.append('gps_accuracy_meters', String(gpsData.accuracy));
+      formData.append('location_captured_at', gpsData.capturedAt);
+      formData.append('location_permission_status', gpsData.permissionStatus);
+      formData.append('evidence_capture_method', 'live_camera');
+      formData.append('address', geocodedAddress || `Lat ${gpsData.lat}, Lng ${gpsData.lng}`);
+      formData.append('locality', geocodedLocality || 'Mangalore');
       if (values.traffic_exposure_note) formData.append('traffic_exposure_note', values.traffic_exposure_note);
       if (values.is_accident_prone) formData.append('is_accident_prone', 'true');
-
-      for (const f of files) {
-        formData.append('images', f);
-      }
+      formData.append('images', capturedFile);
 
       const { data } = await api.post('/reports', formData, {
         headers: { 'Content-Type': 'multipart/form-data' },
@@ -127,9 +294,11 @@ export default function ReportIssuePage() {
       setResult(data.data);
       toast.success(data.message);
       reset();
-      previews.forEach((url) => URL.revokeObjectURL(url));
-      setFiles([]);
-      setPreviews([]);
+      if (previewUrl) URL.revokeObjectURL(previewUrl);
+      setCapturedFile(null);
+      setPreviewUrl(null);
+      setGpsData(null);
+      setPhase('idle');
     } catch (err) {
       toast.error(err.message || 'Failed to submit report');
     } finally {
@@ -140,38 +309,16 @@ export default function ReportIssuePage() {
   return (
     <CitizenShell
       title="Report an Infrastructure Issue"
-      subtitle="Guided geotagged evidence submission with duplicate consolidation & AI-assisted analysis"
+      subtitle="Live camera & verified GPS evidence capture for Mangalore"
     >
       <div className="mx-auto max-w-4xl space-y-6">
-        {/* Step Overview Bar */}
-        <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-          {[
-            { icon: Layers, label: '1. Category' },
-            { icon: Camera, label: '2. Evidence Photos' },
-            { icon: MapPin, label: '3. GPS / Map Pin' },
-            { icon: FileText, label: '4. Hazard Details' },
-          ].map((s) => {
-            const Icon = s.icon;
-            return (
-              <div
-                key={s.label}
-                className="flex items-center gap-2 rounded-xl border border-stone-200 bg-white px-3 py-2.5 text-xs font-semibold text-forest-900 shadow-2xs"
-              >
-                <Icon className="h-4 w-4 shrink-0 text-forest-700" />
-                <span className="truncate">{s.label}</span>
-              </div>
-            );
-          })}
-        </div>
-
-        {/* Submission Result Banner */}
         {result && (
-          <div className="card border-forest-300 bg-forest-50 p-6">
+          <div className="card border-emerald-500/70 bg-emerald-950/60 p-6">
             <div className="flex items-start gap-3">
-              <CheckCircle2 className="mt-0.5 h-6 w-6 shrink-0 text-forest-800" />
+              <CheckCircle2 className="mt-0.5 h-6 w-6 shrink-0 text-emerald-400" />
               <div className="flex-1 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <h3 className="text-base font-bold text-forest-950">
+                  <h3 className="text-base font-bold text-white">
                     Report {result.report.report_code} Submitted
                   </h3>
                   {result.assessment && (
@@ -181,59 +328,195 @@ export default function ReportIssuePage() {
                     />
                   )}
                 </div>
-
-                {result.consolidated_into_existing ? (
-                  <p className="text-sm text-forest-900">
-                    <strong>Duplicate Consolidation:</strong> Your report was matched and consolidated into
-                    existing Master Issue{' '}
-                    <span className="font-mono font-semibold">{result.duplicate_match?.issue_code}</span> (
-                    {result.duplicate_match?.distance_meters}m away, {result.duplicate_match?.similarity_score}% match).
-                  </p>
-                ) : (
-                  <p className="text-sm text-forest-900">
-                    Created a new Master Issue and scored by the Kudla360 Intelligence Engine.
-                  </p>
-                )}
-
-                {result.assessment && (
-                  <div className="rounded-lg border border-forest-200 bg-white p-3 text-xs text-charcoal">
-                    <div className="flex flex-wrap gap-4 font-medium">
-                      <span>Risk Score: <strong>{result.assessment.risk_score}/100</strong></span>
-                      <span>Evidence Confidence: <strong>{result.assessment.evidence_confidence}%</strong></span>
-                      <span>Recommended Action: <strong className="capitalize">{result.assessment.recommended_action.replace(/_/g, ' ')}</strong></span>
-                    </div>
-                  </div>
-                )}
-
+                <p className="text-xs text-emerald-100/85">
+                  {result.consolidated_into_existing
+                    ? `Consolidated into Master Issue ${result.duplicate_match?.issue_code} (${result.duplicate_match?.distance_meters}m away).`
+                    : 'Created a new Master Issue and scored by the KudlaNirmaan Intelligence Engine.'}
+                </p>
                 {result.evidence_analysis && (
-                  <div className="flex items-start gap-2 rounded-lg border border-stone-200 bg-white p-3 text-xs text-stone-700">
-                    <BrainCircuit className="mt-0.5 h-4 w-4 shrink-0 text-forest-700" />
+                  <div className="flex items-start gap-2 rounded-lg border border-emerald-800/70 bg-[#071c12] p-3 text-xs text-emerald-100">
+                    <BrainCircuit className="mt-0.5 h-4 w-4 shrink-0 text-emerald-400" />
                     <div>
                       <p className="font-semibold capitalize">
                         Preliminary Evidence Check ({result.evidence_analysis.outcome.replace(/_/g, ' ')})
                       </p>
-                      <p>{result.evidence_analysis.summary}</p>
-                      <p className="mt-1 text-[11px] text-stone-500">{result.evidence_analysis.disclaimer}</p>
+                      <p className="text-emerald-200/80">{result.evidence_analysis.summary}</p>
                     </div>
                   </div>
-                )}
-
-                {result.points_awarded > 0 && (
-                  <p className="text-xs font-semibold text-forest-800">
-                    +{result.points_awarded} contribution points awarded for verified non-duplicate reporting!
-                  </p>
                 )}
               </div>
             </div>
           </div>
         )}
 
-        <form onSubmit={handleSubmit(onSubmit)} className="card space-y-6 p-5 sm:p-7">
-          {/* Issue Title */}
+        {/* Step 1: GPS + Live Camera Capture Card */}
+        <div className="card space-y-4 p-5 sm:p-6">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-emerald-800/60 pb-3">
+            <div>
+              <h2 className="text-base font-bold text-white">1. Capture Live Photo &amp; GPS Location *</h2>
+              <p className="text-xs text-emerald-200/75">
+                Location permission is requested first, followed by live camera capture. Gallery uploads are disabled to improve evidence quality.
+              </p>
+            </div>
+            {phase === 'idle' && (
+              <button type="button" onClick={startLocationAndCameraFlow} className="btn-primary">
+                <Camera className="h-4 w-4" />
+                Open Camera
+              </button>
+            )}
+          </div>
+
+          {phase === 'idle' && (
+            <div className="rounded-xl border border-emerald-800/60 bg-[#071c12] p-5 text-center">
+              <Camera className="mx-auto h-9 w-9 text-emerald-400" />
+              <p className="mt-2 text-sm font-semibold text-white">Location Permission Required Before Camera Opens</p>
+              <p className="mx-auto mt-1 max-w-md text-xs text-emerald-200/75">
+                When you click <strong>Open Camera</strong>, your browser will ask for GPS location first, then open your rear camera to photograph the infrastructure issue.
+              </p>
+              <button type="button" onClick={startLocationAndCameraFlow} className="btn-primary mt-4">
+                <Camera className="h-4 w-4" />
+                Open Camera
+              </button>
+            </div>
+          )}
+
+          {phase === 'requesting_gps' && (
+            <div className="flex items-center justify-center gap-3 rounded-xl border border-emerald-800/60 bg-[#071c12] p-6 text-sm text-emerald-100">
+              <div className="h-5 w-5 animate-spin rounded-full border-2 border-emerald-800 border-t-emerald-400" />
+              Acquiring high-accuracy GPS coordinates...
+            </div>
+          )}
+
+          {phase === 'gps_error' && (
+            <div className="space-y-3 rounded-xl border border-red-500/50 bg-red-950/50 p-4 text-xs text-red-100">
+              <div className="flex items-start gap-2">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-red-400" />
+                <span>{gpsError}</span>
+              </div>
+              <button type="button" onClick={startLocationAndCameraFlow} className="btn-primary text-xs">
+                <RefreshCw className="h-3.5 w-3.5" />
+                Retry Location &amp; Open Camera
+              </button>
+            </div>
+          )}
+
+          {phase === 'requesting_camera' && (
+            <div className="flex items-center justify-center gap-3 rounded-xl border border-emerald-800/60 bg-[#071c12] p-6 text-sm text-emerald-100">
+              <div className="h-5 w-5 animate-spin rounded-full border-2 border-emerald-800 border-t-emerald-400" />
+              GPS acquired ({gpsData?.lat}, {gpsData?.lng}). Requesting camera permission...
+            </div>
+          )}
+
+          {phase === 'camera_error' && (
+            <div className="space-y-3 rounded-xl border border-red-500/50 bg-red-950/50 p-4 text-xs text-red-100">
+              <div className="flex items-start gap-2">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-red-400" />
+                <span>{cameraError}</span>
+              </div>
+              <button type="button" onClick={openLiveCamera} className="btn-primary text-xs">
+                <RefreshCw className="h-3.5 w-3.5" />
+                Retry Camera
+              </button>
+            </div>
+          )}
+
+          {phase === 'camera_open' && (
+            <div className="space-y-3">
+              <div className="relative overflow-hidden rounded-xl border border-emerald-700 bg-black">
+                <video ref={videoRef} playsInline muted className="max-h-[400px] w-full object-cover" />
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <button type="button" onClick={handleCloseCamera} className="btn-secondary text-xs">
+                  <X className="h-3.5 w-3.5" />
+                  Close Camera
+                </button>
+                <button type="button" onClick={capturePhoto} className="btn-primary px-6 py-2.5">
+                  <Camera className="h-4 w-4" />
+                  Capture Photo
+                </button>
+              </div>
+            </div>
+          )}
+
+          {(phase === 'captured_preview' || phase === 'confirmed') && previewUrl && (
+            <div className="space-y-4">
+              <div className="overflow-hidden rounded-xl border border-emerald-700 bg-black">
+                <img src={previewUrl} alt="Captured evidence" className="max-h-72 w-full object-contain" />
+              </div>
+
+              {phase === 'captured_preview' && (
+                <div className="flex flex-wrap justify-end gap-2">
+                  <button type="button" onClick={handleRetake} className="btn-secondary">
+                    <RotateCcw className="h-4 w-4" />
+                    Retake
+                  </button>
+                  <button type="button" onClick={() => setPhase('confirmed')} className="btn-primary">
+                    <CheckCircle2 className="h-4 w-4" />
+                    Continue
+                  </button>
+                </div>
+              )}
+
+              {phase === 'confirmed' && (
+                <div className="flex items-center justify-between rounded-lg border border-emerald-700/60 bg-emerald-950/60 px-3 py-2 text-xs text-emerald-200">
+                  <span className="flex items-center gap-1.5 font-semibold text-emerald-300">
+                    <CheckCircle2 className="h-4 w-4" />
+                    Live photo locked for submission
+                  </span>
+                  <button type="button" onClick={handleRetake} className="text-emerald-400 hover:underline">
+                    Retake Photo
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Hidden canvas for frame capture */}
+          <canvas ref={canvasRef} className="hidden" />
+
+          {/* Captured GPS Details + Auto-Centered Map */}
+          {gpsData && (
+            <div className="space-y-3 border-t border-emerald-800/60 pt-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex items-center gap-2 text-emerald-200">
+                  <MapPin className="h-4 w-4 text-emerald-400" />
+                  <span>
+                    <strong>Detected Address:</strong> {geocodedAddress || 'Resolving address...'}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <span className="rounded bg-[#071c12] px-2 py-0.5 font-mono text-[11px] text-emerald-300">
+                    Accuracy: ±{gpsData.accuracy}m
+                  </span>
+                  {gpsData.accuracy > 100 && (
+                    <button type="button" onClick={startLocationAndCameraFlow} className="text-amber-300 underline">
+                      Poor GPS — Retry
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {gpsData.accuracy > 100 && (
+                <div className="rounded-lg border border-amber-500/40 bg-amber-950/50 p-2.5 text-xs text-amber-200">
+                  GPS accuracy is ±{gpsData.accuracy}m (low precision). You may retry in an open area for a tighter pin.
+                </div>
+              )}
+
+              <MapPicker
+                mode="picker"
+                selectedPosition={{ lat: gpsData.lat, lng: gpsData.lng }}
+                heightClass="h-56 sm:h-64"
+              />
+            </div>
+          )}
+        </div>
+
+        {/* Step 2: Issue Details Form */}
+        <form onSubmit={handleSubmit(onSubmit)} className="card space-y-5 p-5 sm:p-6">
+          <h2 className="text-base font-bold text-white">2. Issue Details</h2>
+
           <div>
-            <label className="mb-1.5 block text-sm font-semibold text-white">
-              Issue Title *
-            </label>
+            <label className="mb-1.5 block text-xs font-semibold text-emerald-100">Issue Title *</label>
             <input
               type="text"
               className="input-field"
@@ -243,11 +526,13 @@ export default function ReportIssuePage() {
             {errors.title && <p className="mt-1 text-xs text-red-400">{errors.title.message}</p>}
           </div>
 
-          {/* Step 1: Visual Category Picker */}
           <div>
-            <label className="mb-2 block text-sm font-semibold text-charcoal">
-              1. Select Infrastructure Category *
-            </label>
+            <label className="mb-2 block text-xs font-semibold text-emerald-100">Infrastructure Category *</label>
+            {catError && (
+              <div className="mb-2 rounded-lg border border-red-500/40 bg-red-950/50 p-2.5 text-xs text-red-200">
+                {catError}
+              </div>
+            )}
             <input type="hidden" {...register('category_id', { required: 'Please select a category' })} />
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
               {categories.map((cat) => {
@@ -257,15 +542,15 @@ export default function ReportIssuePage() {
                     key={cat.id}
                     type="button"
                     onClick={() => setValue('category_id', cat.id, { shouldValidate: true })}
-                    className={`flex items-center justify-between rounded-xl border px-3.5 py-2.5 text-left text-xs font-medium transition-all ${
+                    className={`flex items-center justify-between rounded-xl border px-3 py-2.5 text-left text-xs font-medium transition-all ${
                       active
-                        ? 'border-forest-800 bg-forest-50 text-forest-950 ring-1 ring-forest-800'
-                        : 'border-stone-200 bg-white text-charcoal hover:border-forest-400'
+                        ? 'border-emerald-400 bg-emerald-500/20 text-white ring-1 ring-emerald-400'
+                        : 'border-emerald-800/70 bg-[#071c12] text-emerald-100 hover:border-emerald-600'
                     }`}
                   >
                     <span className="pr-2">{cat.name}</span>
                     {cat.emergency_capable && (
-                      <span className="shrink-0 rounded bg-red-50 px-1.5 py-0.5 text-[10px] font-semibold text-red-700">
+                      <span className="shrink-0 rounded bg-red-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-red-300">
                         SOS
                       </span>
                     )}
@@ -273,115 +558,27 @@ export default function ReportIssuePage() {
                 );
               })}
             </div>
-            {errors.category_id && <p className="mt-1.5 text-xs text-red-600">{errors.category_id.message}</p>}
+            {errors.category_id && <p className="mt-1 text-xs text-red-400">{errors.category_id.message}</p>}
           </div>
 
-          {/* Step 2: Photographs with Preview */}
-          <div>
-            <label className="mb-2 block text-sm font-semibold text-charcoal">
-              2. Upload Evidence Photographs (Max 5 images, 5MB each)
-            </label>
-            <label className="flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed border-stone-300 bg-stone-50/70 px-4 py-6 text-center transition-colors hover:border-forest-600 hover:bg-forest-50/40">
-              <Upload className="h-6 w-6 text-forest-700" />
-              <span className="mt-2 text-sm font-medium text-charcoal">
-                Tap or click to attach JPEG, PNG, or WEBP photos
-              </span>
-              <span className="mt-0.5 text-xs text-stone-500">
-                Clear photos improve evidence confidence &amp; speed up verification
-              </span>
-              <input type="file" multiple accept="image/jpeg,image/png,image/webp" className="hidden" onChange={handleFileChange} />
-            </label>
-
-            {previews.length > 0 && (
-              <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-5">
-                {previews.map((src, idx) => (
-                  <div key={src} className="group relative overflow-hidden rounded-lg border border-stone-200">
-                    <img src={src} alt={files[idx]?.name} className="h-24 w-full object-cover" />
-                    <button
-                      type="button"
-                      onClick={() => removeFile(idx)}
-                      className="absolute right-1 top-1 rounded-full bg-charcoal/80 p-1 text-white hover:bg-red-700"
-                      aria-label="Remove image"
-                    >
-                      <X className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-
-          {/* Step 3: GPS & Map Selection */}
-          <div className="space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <label className="text-sm font-semibold text-charcoal">
-                3. Pin Location on Mangalore Map or Capture GPS *
-              </label>
-              <button type="button" onClick={captureGPS} className="btn-secondary py-1.5 text-xs">
-                <Crosshair className="h-3.5 w-3.5" />
-                Use My Current GPS
-              </button>
-            </div>
-            <MapPicker
-              mode="picker"
-              selectedPosition={position}
-              onSelectLocation={(lat, lng) => setPosition({ lat, lng })}
-              heightClass="h-64 sm:h-72"
-            />
-            <div className="grid gap-4 sm:grid-cols-3">
-              <div>
-                <label className="mb-1 block text-xs font-medium text-stone-600">Coordinates</label>
-                <input
-                  type="text"
-                  readOnly
-                  value={`${position.lat}, ${position.lng}`}
-                  className="input-field bg-stone-50 font-mono text-xs"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-xs font-medium text-stone-600">Locality / Area</label>
-                <input
-                  type="text"
-                  className="input-field"
-                  placeholder="e.g., Hampankatta, Kadri"
-                  {...register('locality')}
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-xs font-medium text-stone-600">Landmark / Street</label>
-                <input
-                  type="text"
-                  className="input-field"
-                  placeholder="e.g., Near Jyothi Circle"
-                  {...register('address')}
-                />
-              </div>
-            </div>
-          </div>
-
-          {/* Step 4: Description, Severity & Road Hazard Flags */}
           <div className="grid gap-4 sm:grid-cols-3">
             <div className="sm:col-span-2">
-              <label className="mb-1.5 block text-sm font-semibold text-charcoal">
-                4. Detailed Description *
-              </label>
+              <label className="mb-1.5 block text-xs font-semibold text-emerald-100">Detailed Description *</label>
               <textarea
                 rows={4}
                 className="input-field"
-                placeholder="Describe the exact problem, nearby schools/hospitals/bus stops, and safety impact..."
+                placeholder="Describe the problem, nearby landmarks, and safety impact..."
                 {...register('description', {
                   required: 'Description is required',
-                  minLength: { value: 10, message: 'Please provide at least 10 characters' },
+                  minLength: { value: 10, message: 'Minimum 10 characters required' },
                 })}
               />
-              {errors.description && <p className="mt-1 text-xs text-red-600">{errors.description.message}</p>}
+              {errors.description && <p className="mt-1 text-xs text-red-400">{errors.description.message}</p>}
             </div>
 
             <div className="space-y-3">
               <div>
-                <label className="mb-1.5 block text-sm font-semibold text-charcoal">
-                  5. Observed Severity
-                </label>
+                <label className="mb-1.5 block text-xs font-semibold text-emerald-100">Observed Severity</label>
                 <select className="input-field" {...register('severity_observation')}>
                   <option value="low">Low — Minor wear</option>
                   <option value="moderate">Moderate — Needs attention</option>
@@ -389,34 +586,37 @@ export default function ReportIssuePage() {
                   <option value="critical">Critical — Immediate safety risk</option>
                 </select>
               </div>
-
-              <label className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50/70 p-2.5 text-xs font-medium text-amber-950">
-                <input type="checkbox" className="mt-0.5 h-4 w-4 rounded border-stone-300" {...register('is_accident_prone')} />
+              <label className="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-950/40 p-2.5 text-xs text-amber-100">
+                <input type="checkbox" className="mt-0.5 h-4 w-4 rounded" {...register('is_accident_prone')} />
                 <span>Flag as dangerous road / accident-prone hazard</span>
               </label>
             </div>
           </div>
 
           <div>
-            <label className="mb-1 block text-xs font-semibold text-stone-600">
-              Commuter / Traffic Exposure Observation (Optional)
+            <label className="mb-1 block text-xs font-semibold text-emerald-100">
+              Commuter / Traffic Exposure Note (Optional)
             </label>
             <input
               type="text"
               className="input-field"
-              placeholder="e.g., Heavy school bus traffic, blind curve, or peak-hour bottleneck..."
+              placeholder="e.g., School bus route, blind curve, heavy evening traffic"
               {...register('traffic_exposure_note')}
             />
           </div>
 
-          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-stone-200 pt-4">
-            <p className="flex items-center gap-1.5 text-xs text-stone-500">
-              <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600" />
-              Your personal identity is never shown on public maps.
+          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-emerald-800/60 pt-4">
+            <p className="flex items-center gap-1.5 text-[11px] text-emerald-200/70">
+              <ShieldCheck className="h-4 w-4 shrink-0 text-emerald-400" />
+              Live camera &amp; GPS metadata improve evidence quality; final verification is performed by authorized officials.
             </p>
-            <button type="submit" disabled={submitting} className="btn-primary px-6 py-2.5">
+            <button
+              type="submit"
+              disabled={submitting || !gpsData || !capturedFile || phase !== 'confirmed'}
+              className="btn-primary px-6 py-2.5"
+            >
               <Send className="h-4 w-4" />
-              {submitting ? 'Analyzing & Submitting...' : 'Submit Report'}
+              {submitting ? 'Submitting Report...' : 'Submit Report'}
             </button>
           </div>
         </form>
