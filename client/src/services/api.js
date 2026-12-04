@@ -20,10 +20,12 @@ api.interceptors.request.use(async (config) => {
 api.interceptors.response.use(
   (response) => response,
   (error) => {
-    const message =
-      error?.response?.data?.message ||
-      error?.message ||
-      'An unexpected error occurred';
+    const data = error?.response?.data;
+    let message = data?.message || error?.message || 'An unexpected error occurred';
+    if (Array.isArray(data?.details) && data.details.length > 0) {
+      const detailText = data.details.map((d) => `${d.field}: ${d.message}`).join('; ');
+      message = `${message} (${detailText})`;
+    }
     return Promise.reject(new Error(message));
   }
 );

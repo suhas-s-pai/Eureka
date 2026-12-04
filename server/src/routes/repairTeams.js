@@ -3,9 +3,23 @@ import multer from 'multer';
 import { v4 as uuidv4 } from 'uuid';
 import { z } from 'zod';
 import { authenticate, authorize, ROLES } from '../middleware/auth.js';
-import { supabaseAdmin } from '../config/supabase.js';
+import { supabaseAdmin, createUserClient } from '../config/supabase.js';
 import { sendSuccess, AppError } from '../utils/apiResponse.js';
 import { logAudit } from '../services/auditService.js';
+
+function mapTeamDbError(err, fallbackMsg) {
+  console.error('[RepairTeams DB Error]', { code: err?.code, message: err?.message });
+  if (err?.code === '42P01') {
+    return new AppError('Repair team applications table is not initialized. Please run migration 004 in Supabase SQL Editor.', 503);
+  }
+  if (err?.code === '23505') {
+    return new AppError('You already have an active Repair Team application.', 409);
+  }
+  if (err?.code === '42501') {
+    return new AppError('Database permission denied for Repair Team applications.', 403);
+  }
+  return new AppError(fallbackMsg, 500);
+}
 
 const router = express.Router();
 
@@ -46,19 +60,34 @@ const upload = multer({
 // Citizen submits a Repair Team Registration application
 router.post('/apply', authenticate, upload.array('documents', 3), async (req, res, next) => {
   try {
-    if (req.profile.role !== ROLES.CITIZEN) {
+    if (![ROLES.CITIZEN, ROLES.ENGINEER].includes(req.profile.role)) {
       throw new AppError('Only citizen accounts can apply to register as a repair team.', 403);
     }
 
     const parsed = applySchema.parse(req.body);
+    let db = req.dbClient || supabaseAdmin;
 
     // Prevent duplicate active applications
-    const { data: existing } = await supabaseAdmin
+    let { data: existing, error: existErr } = await db
       .from('repair_team_applications')
       .select('id, application_code, status')
       .eq('user_id', req.profile.id)
       .in('status', ['PENDING', 'UNDER_REVIEW', 'APPROVED'])
       .maybeSingle();
+
+    if (existErr && existErr.code === '42501' && req.accessToken) {
+      db = createUserClient(req.accessToken);
+      const retry = await db
+        .from('repair_team_applications')
+        .select('id, application_code, status')
+        .eq('user_id', req.profile.id)
+        .in('status', ['PENDING', 'UNDER_REVIEW', 'APPROVED'])
+        .maybeSingle();
+      existing = retry.data;
+      existErr = retry.error;
+    }
+
+    if (existErr) throw mapTeamDbError(existErr, 'Could not verify existing team applications.');
 
     if (existing) {
       throw new AppError(
@@ -82,7 +111,7 @@ router.post('/apply', authenticate, upload.array('documents', 3), async (req, re
       }
     }
 
-    const { data: application, error } = await supabaseAdmin
+    const { data: application, error } = await db
       .from('repair_team_applications')
       .insert({
         user_id: req.profile.id,
@@ -93,7 +122,7 @@ router.post('/apply', authenticate, upload.array('documents', 3), async (req, re
       .select('*')
       .single();
 
-    if (error) throw error;
+    if (error) throw mapTeamDbError(error, 'Could not save Repair Team application.');
 
     await supabaseAdmin.from('notifications').insert({
       user_id: req.profile.id,

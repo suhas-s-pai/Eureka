@@ -498,8 +498,14 @@ export default function RoleRequestPage() {
                 rows={2}
                 className="input-field"
                 placeholder="Summarize past site inspection, municipal audit, or structural assessment experience..."
-                {...engForm.register('previous_experience', { required: true, minLength: 5 })}
+                {...engForm.register('previous_experience', {
+                  required: 'Previous experience is required',
+                  minLength: { value: 5, message: 'Minimum 5 characters required' },
+                })}
               />
+              {engForm.formState.errors.previous_experience && (
+                <p className="mt-1 text-xs text-red-400">{engForm.formState.errors.previous_experience.message}</p>
+              )}
             </div>
 
             <div>
@@ -508,8 +514,14 @@ export default function RoleRequestPage() {
                 type="text"
                 className="input-field"
                 placeholder="e.g., Pavement condition survey, drainage hydraulics, electrical safety audit"
-                {...engForm.register('technical_skills', { required: true, minLength: 3 })}
+                {...engForm.register('technical_skills', {
+                  required: 'Technical skills are required',
+                  minLength: { value: 3, message: 'Minimum 3 characters required' },
+                })}
               />
+              {engForm.formState.errors.technical_skills && (
+                <p className="mt-1 text-xs text-red-400">{engForm.formState.errors.technical_skills.message}</p>
+              )}
             </div>
 
             <div>
@@ -518,8 +530,14 @@ export default function RoleRequestPage() {
                 rows={3}
                 className="input-field"
                 placeholder="Explain why you want to serve as a KudlaNirmaan Field Engineer..."
-                {...engForm.register('description', { required: true, minLength: 10 })}
+                {...engForm.register('description', {
+                  required: 'Application description is required',
+                  minLength: { value: 10, message: 'Minimum 10 characters required' },
+                })}
               />
+              {engForm.formState.errors.description && (
+                <p className="mt-1 text-xs text-red-400">{engForm.formState.errors.description.message}</p>
+              )}
             </div>
 
             <div>
