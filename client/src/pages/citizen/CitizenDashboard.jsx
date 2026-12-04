@@ -12,6 +12,7 @@ import {
   MapPin,
   RefreshCw,
   ShieldCheck,
+  Trash2,
 } from 'lucide-react';
 import CitizenShell from './CitizenShell';
 import api from '../../services/api';
@@ -39,6 +40,7 @@ export default function CitizenDashboard() {
   const [notifications, setNotifications] = useState([]);
   const [locStatus, setLocStatus] = useState(null);
   const [updatingLoc, setUpdatingLoc] = useState(false);
+  const [confirmClearNotifs, setConfirmClearNotifs] = useState(false);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
@@ -399,20 +401,83 @@ export default function CitizenDashboard() {
 
             {/* Resolution & Activity Notifications */}
             <div className="card p-5">
-              <h3 className="mb-3 flex items-center gap-2 text-sm font-bold text-white">
-                <Bell className="h-4 w-4 text-emerald-400" />
-                Recent Updates &amp; Resolutions
-              </h3>
+              <div className="mb-3 flex items-center justify-between gap-2">
+                <h3 className="flex items-center gap-2 text-sm font-bold text-white">
+                  <Bell className="h-4 w-4 text-emerald-400" />
+                  Recent Updates &amp; Resolutions
+                </h3>
+                {notifications.length > 0 && !confirmClearNotifs && (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmClearNotifs(true)}
+                    className="text-[11px] font-semibold text-rose-300 hover:text-rose-200"
+                  >
+                    Clear All
+                  </button>
+                )}
+              </div>
+              {confirmClearNotifs && (
+                <div className="mb-3 flex items-center justify-between gap-2 rounded-lg border border-rose-900/60 bg-rose-950/50 px-3 py-2 text-xs">
+                  <span className="text-rose-200">Clear all notifications?</span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setConfirmClearNotifs(false)}
+                      className="rounded px-2 py-1 text-[11px] text-emerald-200 hover:bg-emerald-900/50"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const prev = notifications;
+                        setNotifications([]);
+                        setConfirmClearNotifs(false);
+                        try {
+                          await api.delete('/notifications');
+                          toast.info('All notifications cleared');
+                        } catch {
+                          setNotifications(prev);
+                          toast.error('Failed to clear notifications');
+                        }
+                      }}
+                      className="rounded bg-rose-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-rose-500"
+                    >
+                      Confirm
+                    </button>
+                  </div>
+                </div>
+              )}
               {notifications.length === 0 ? (
                 <p className="text-xs text-emerald-200/70">No notifications yet.</p>
               ) : (
                 <div className="space-y-2.5">
                   {notifications.slice(0, 3).map((n) => (
                     <div key={n.id} className="rounded-lg border border-emerald-800/60 bg-[#071c12] p-3 text-xs">
-                      <p className="flex items-center gap-1.5 font-semibold text-emerald-300">
-                        <CheckCircle2 className="h-3.5 w-3.5" />
-                        {n.title}
-                      </p>
+                      <div className="flex items-start justify-between gap-2">
+                        <p className="flex items-center gap-1.5 font-semibold text-emerald-300">
+                          <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                          {n.title}
+                        </p>
+                        <button
+                          type="button"
+                          aria-label="Delete notification"
+                          onClick={async () => {
+                            const prev = notifications;
+                            setNotifications((curr) => curr.filter((x) => x.id !== n.id));
+                            try {
+                              await api.delete(`/notifications/${n.id}`);
+                              toast.info('Notification deleted');
+                            } catch {
+                              setNotifications(prev);
+                              toast.error('Failed to delete notification');
+                            }
+                          }}
+                          className="shrink-0 rounded p-1 text-emerald-300/60 hover:bg-rose-950/60 hover:text-rose-300"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
                       <p className="mt-1 text-emerald-100/85">{n.message}</p>
                       {n.metadata?.completion_photo_url && (
                         <img

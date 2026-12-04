@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
-import { Menu, X, LogOut, Bell, Building2, CheckCircle2 } from 'lucide-react';
+import { Menu, X, LogOut, Bell, Building2, CheckCircle2, Trash2 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
 import { useToast } from '../contexts/ToastContext';
 import api from '../services/api';
@@ -8,6 +8,9 @@ import api from '../services/api';
 export default function PortalLayout({ title, subtitle, navItems = [], badgeCounts = {}, children }) {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [notifOpen, setNotifOpen] = useState(false);
+  const [confirmClearAll, setConfirmClearAll] = useState(false);
+  const [deletingNotifId, setDeletingNotifId] = useState(null);
+  const [clearingAll, setClearingAll] = useState(false);
   const [notifications, setNotifications] = useState([]);
   const notifRef = useRef(null);
   const { profile, signOut } = useAuth();
@@ -56,6 +59,38 @@ export default function PortalLayout({ title, subtitle, navItems = [], badgeCoun
       n.metadata?.action_url ||
       (n.type === 'community_verification_request' ? '/citizen/community-verification' : null);
     if (target) navigate(target);
+  };
+
+  const handleDeleteNotification = async (e, id) => {
+    e.stopPropagation();
+    const prev = notifications;
+    setDeletingNotifId(id);
+    setNotifications((curr) => curr.filter((n) => n.id !== id));
+    try {
+      await api.delete(`/notifications/${id}`);
+      toast.info('Notification deleted');
+    } catch (err) {
+      setNotifications(prev);
+      toast.error(err.response?.data?.message || 'Failed to delete notification');
+    } finally {
+      setDeletingNotifId(null);
+    }
+  };
+
+  const handleClearAllNotifications = async () => {
+    const prev = notifications;
+    setClearingAll(true);
+    setNotifications([]);
+    setConfirmClearAll(false);
+    try {
+      await api.delete('/notifications');
+      toast.info('All notifications cleared');
+    } catch (err) {
+      setNotifications(prev);
+      toast.error(err.response?.data?.message || 'Failed to clear notifications');
+    } finally {
+      setClearingAll(false);
+    }
   };
 
   const handleLogout = async () => {
@@ -187,39 +222,92 @@ export default function PortalLayout({ title, subtitle, navItems = [], badgeCoun
               </button>
 
               {notifOpen && (
-                <div className="absolute right-0 z-50 mt-2 w-80 max-w-[calc(100vw-2rem)] overflow-hidden rounded-xl border border-emerald-800 bg-[#071e13] shadow-2xl">
-                  <div className="flex items-center justify-between border-b border-emerald-900/70 px-4 py-2.5">
-                    <span className="text-xs font-bold text-white">Notifications</span>
-                    <span className="text-[11px] text-emerald-300/80">{unreadCount} unread</span>
+                <div className="fixed right-3 top-16 z-50 w-[min(360px,calc(100vw-24px))] overflow-hidden rounded-xl border border-emerald-800 bg-[#071e13] shadow-2xl sm:absolute sm:right-0 sm:top-auto sm:mt-2 sm:w-96 sm:max-w-[calc(100vw-2rem)]">
+                  <div className="flex items-center justify-between gap-2 border-b border-emerald-900/70 px-4 py-2.5">
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs font-bold text-white">Notifications</span>
+                      <span className="rounded-full bg-emerald-950 px-2 py-0.5 text-[10px] font-medium text-emerald-300/85">
+                        {unreadCount} unread
+                      </span>
+                    </div>
+                    {notifications.length > 0 && !confirmClearAll && (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmClearAll(true)}
+                        className="text-[11px] font-semibold text-rose-300 transition-colors hover:text-rose-200"
+                      >
+                        Clear All
+                      </button>
+                    )}
                   </div>
-                  <div className="max-h-80 divide-y divide-emerald-900/60 overflow-y-auto">
-                    {notifications.length === 0 ? (
-                      <p className="p-4 text-center text-xs text-emerald-200/70">No notifications yet.</p>
-                    ) : (
-                      notifications.slice(0, 12).map((n) => (
+
+                  {confirmClearAll && (
+                    <div className="flex items-center justify-between gap-2 border-b border-rose-900/60 bg-rose-950/50 px-4 py-2 text-xs">
+                      <span className="text-rose-200">Clear all notifications?</span>
+                      <div className="flex items-center gap-2">
                         <button
-                          key={n.id}
                           type="button"
+                          onClick={() => setConfirmClearAll(false)}
+                          className="rounded px-2 py-1 text-[11px] text-emerald-200 hover:bg-emerald-900/50"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          disabled={clearingAll}
+                          onClick={handleClearAllNotifications}
+                          className="rounded bg-rose-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-rose-500 disabled:opacity-50"
+                        >
+                          {clearingAll ? 'Clearing...' : 'Confirm'}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="max-h-[70vh] divide-y divide-emerald-900/60 overflow-y-auto sm:max-h-80">
+                    {notifications.length === 0 ? (
+                      <p className="p-5 text-center text-xs text-emerald-200/70">No notifications yet.</p>
+                    ) : (
+                      notifications.map((n) => (
+                        <div
+                          key={n.id}
+                          role="button"
+                          tabIndex={0}
                           onClick={() => handleNotificationClick(n)}
-                          className={`block w-full px-4 py-3 text-left transition-colors hover:bg-emerald-900/40 ${
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') handleNotificationClick(n);
+                          }}
+                          className={`group flex w-full cursor-pointer items-start justify-between gap-2.5 px-3.5 py-3 text-left transition-colors hover:bg-emerald-900/40 sm:px-4 ${
                             n.is_read ? 'opacity-75' : 'bg-emerald-950/50'
                           }`}
                         >
-                          <div className="flex items-start justify-between gap-2">
-                            <p className="flex items-center gap-1.5 text-xs font-semibold text-emerald-300">
-                              {!n.is_read ? (
-                                <span className="h-2 w-2 shrink-0 rounded-full bg-emerald-400" />
-                              ) : (
-                                <CheckCircle2 className="h-3 w-3 shrink-0 text-emerald-500/70" />
-                              )}
-                              {n.title}
-                            </p>
-                            <span className="shrink-0 text-[10px] text-emerald-300/60">
-                              {new Date(n.created_at).toLocaleDateString()}
-                            </span>
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-start justify-between gap-2">
+                              <p className="flex items-center gap-1.5 text-xs font-semibold text-emerald-300">
+                                {!n.is_read ? (
+                                  <span className="h-2 w-2 shrink-0 rounded-full bg-emerald-400" />
+                                ) : (
+                                  <CheckCircle2 className="h-3 w-3 shrink-0 text-emerald-500/70" />
+                                )}
+                                <span className="truncate">{n.title}</span>
+                              </p>
+                              <span className="shrink-0 text-[10px] text-emerald-300/60">
+                                {new Date(n.created_at).toLocaleDateString()}
+                              </span>
+                            </div>
+                            <p className="mt-1 text-[11px] leading-snug text-emerald-100/85">{n.message}</p>
                           </div>
-                          <p className="mt-1 text-[11px] leading-snug text-emerald-100/85">{n.message}</p>
-                        </button>
+                          <button
+                            type="button"
+                            disabled={deletingNotifId === n.id}
+                            onClick={(e) => handleDeleteNotification(e, n.id)}
+                            aria-label="Delete notification"
+                            title="Delete notification"
+                            className="mt-0.5 shrink-0 rounded p-1.5 text-emerald-300/60 transition-colors hover:bg-rose-950/70 hover:text-rose-300 disabled:opacity-40"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
                       ))
                     )}
                   </div>

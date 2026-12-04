@@ -38,6 +38,39 @@ router.patch('/notifications/:id/read', authenticate, async (req, res, next) => 
   }
 });
 
+router.delete('/notifications/:id', authenticate, async (req, res, next) => {
+  try {
+    const { data, error } = await supabaseAdmin
+      .from('notifications')
+      .delete()
+      .eq('id', req.params.id)
+      .eq('user_id', req.profile.id)
+      .select('id')
+      .maybeSingle();
+    if (error) throw error;
+    if (!data) throw new AppError('Notification not found', 404);
+    return sendSuccess(res, 'Notification deleted', { deleted_id: data.id });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+router.delete('/notifications', authenticate, async (req, res, next) => {
+  try {
+    const { data, error } = await supabaseAdmin
+      .from('notifications')
+      .delete()
+      .eq('user_id', req.profile.id)
+      .select('id');
+    if (error) throw error;
+    return sendSuccess(res, 'All notifications cleared', {
+      deleted_count: (data || []).length,
+    });
+  } catch (err) {
+    return next(err);
+  }
+});
+
 // Followed Locations
 router.get('/followed-locations', authenticate, async (req, res, next) => {
   try {
