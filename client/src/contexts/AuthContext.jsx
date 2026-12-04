@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { supabase, isSupabaseConfigured } from '../services/supabase';
 import api from '../services/api';
 
@@ -26,22 +26,34 @@ export function AuthProvider({ children }) {
   const [teamApplication, setTeamApplication] = useState(null);
   const [approvedTeam, setApprovedTeam] = useState(null);
   const [loading, setLoading] = useState(true);
+  const inFlightProfileRef = useRef(null);
 
   const loadBackendProfile = useCallback(async () => {
-    try {
-      const { data } = await api.get('/auth/me');
-      setProfile(data.data.profile);
-      setPermissions(data.data.permissions || []);
-      setTeamApplication(data.data.team_application || null);
-      setApprovedTeam(data.data.approved_team || null);
-      return { data: data.data, error: null };
-    } catch (err) {
-      setProfile(null);
-      setPermissions([]);
-      setTeamApplication(null);
-      setApprovedTeam(null);
-      return { data: null, error: err?.message || 'Failed to load user profile' };
+    if (inFlightProfileRef.current) {
+      return inFlightProfileRef.current;
     }
+
+    const promise = (async () => {
+      try {
+        const { data } = await api.get('/auth/me');
+        setProfile(data.data.profile);
+        setPermissions(data.data.permissions || []);
+        setTeamApplication(data.data.team_application || null);
+        setApprovedTeam(data.data.approved_team || null);
+        return { data: data.data, error: null };
+      } catch (err) {
+        setProfile(null);
+        setPermissions([]);
+        setTeamApplication(null);
+        setApprovedTeam(null);
+        return { data: null, error: err?.message || 'Failed to load user profile' };
+      } finally {
+        inFlightProfileRef.current = null;
+      }
+    })();
+
+    inFlightProfileRef.current = promise;
+    return promise;
   }, []);
 
   useEffect(() => {

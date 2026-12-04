@@ -68,18 +68,43 @@ export async function authenticate(req, res, next) {
       .eq('id', data.user.id)
       .maybeSingle();
 
-    // Prevent duplicate profiles if user signed in via Google OAuth after email/password
-    if (!profile && data.user.email) {
-      const { data: byEmail } = await supabaseAdmin
-        .from('profiles')
-        .select('*')
-        .eq('email', data.user.email)
-        .maybeSingle();
-      profile = byEmail;
+    if (profileError) {
+      console.error('[Auth] Profile lookup by id failed:', {
+        code: profileError.code,
+        message: profileError.message,
+      });
+      return sendError(
+        res,
+        `Could not query user profile (${profileError.code || 'DB_ERROR'}: ${profileError.message}).`,
+        500
+      );
     }
 
-    // Auto-create citizen profile if missing (e.g., first-time OAuth before trigger)
+    const userEmail = (data.user.email || data.user.user_metadata?.email || '').trim();
+
+    // Prevent duplicate profiles if user signed in via Google OAuth after email/password
+    if (!profile && userEmail) {
+      const { data: byEmail, error: emailErr } = await supabaseAdmin
+        .from('profiles')
+        .select('*')
+        .ilike('email', userEmail)
+        .maybeSingle();
+
+      if (emailErr) {
+        console.error('[Auth] Profile lookup by email failed:', {
+          code: emailErr.code,
+          message: emailErr.message,
+        });
+      }
+      profile = byEmail || null;
+    }
+
+    // Auto-create citizen profile if missing (first-time Google OAuth)
     if (!profile) {
+      if (!userEmail) {
+        return sendError(res, 'Could not initialize user profile: authenticated account has no email.', 400);
+      }
+
       const { data: created, error: createErr } = await supabaseAdmin
         .from('profiles')
         .insert({
@@ -87,10 +112,10 @@ export async function authenticate(req, res, next) {
           full_name:
             data.user.user_metadata?.full_name ||
             data.user.user_metadata?.name ||
-            data.user.email?.split('@')[0] ||
+            userEmail.split('@')[0] ||
             'Citizen',
-          email: data.user.email,
-          role: ROLES.CITIZEN,
+          email: userEmail,
+          role: ROLES.CITIZEN, // Never auto-grant government/admin/worker roles
           locality: 'Mangalore',
           account_status: 'active',
         })
@@ -98,9 +123,44 @@ export async function authenticate(req, res, next) {
         .single();
 
       if (createErr) {
-        return sendError(res, 'Could not initialize user profile.', 403);
+        // Handle concurrent request race or existing email conflict (23505) without overwriting roles
+        if (createErr.code === '23505') {
+          const { data: existingById } = await supabaseAdmin
+            .from('profiles')
+            .select('*')
+            .eq('id', data.user.id)
+            .maybeSingle();
+
+          const existing =
+            existingById ||
+            (
+              await supabaseAdmin
+                .from('profiles')
+                .select('*')
+                .ilike('email', userEmail)
+                .maybeSingle()
+            ).data;
+
+          if (existing) {
+            profile = existing;
+          }
+        }
+
+        if (!profile) {
+          console.error('[Auth] Profile initialization failed:', {
+            code: createErr.code,
+            message: createErr.message,
+            hint: createErr.hint,
+          });
+          return sendError(
+            res,
+            `Could not initialize user profile (${createErr.code || 'INSERT_ERROR'}: ${createErr.message}).`,
+            403
+          );
+        }
+      } else {
+        profile = created;
       }
-      profile = created;
     }
 
     if (profile.account_status !== 'active' && !req.originalUrl.includes('/auth/me')) {
