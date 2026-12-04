@@ -22,12 +22,12 @@ import { useToast } from '../../contexts/ToastContext';
 import { PriorityBadge, StatusBadge } from '../../components/StatusBadge';
 
 export default function WorkerPortal() {
-  const { profile } = useAuth();
+  const { profile, approvedTeam } = useAuth();
   const toast = useToast();
   const [workOrders, setWorkOrders] = useState([]);
   const [verificationReqs, setVerificationReqs] = useState([]);
   const [activeTab, setActiveTab] = useState('assigned');
-  const [section, setSection] = useState('dashboard'); // 'dashboard' | 'verifications'
+  const [section, setSection] = useState('dashboard'); // 'dashboard' | 'verifications' | 'team'
   const [loading, setLoading] = useState(true);
 
   // Modals
@@ -36,6 +36,7 @@ export default function WorkerPortal() {
   const [beforeFile, setBeforeFile] = useState(null);
   const [afterFile, setAfterFile] = useState(null);
   const [completionDesc, setCompletionDesc] = useState('');
+  const [materialsUsed, setMaterialsUsed] = useState('');
   const [completionDate, setCompletionDate] = useState(new Date().toISOString().slice(0, 10));
   const [submitting, setSubmitting] = useState(false);
 
@@ -90,7 +91,10 @@ export default function WorkerPortal() {
     setSubmitting(true);
     try {
       const fd = new FormData();
-      fd.append('completion_description', completionDesc);
+      fd.append(
+        'completion_description',
+        materialsUsed ? `${completionDesc}\nMaterials Used: ${materialsUsed}` : completionDesc
+      );
       fd.append('completion_date', completionDate);
       if (beforeFile) fd.append('before_image', beforeFile);
       if (afterFile) fd.append('after_image', afterFile);
@@ -155,16 +159,23 @@ export default function WorkerPortal() {
       badgeCounts={{ '/worker#works': assignedCount + inProgressCount }}
     >
       <div className="space-y-6">
-        {/* Top Mode Switcher when Field Engineer */}
-        {isEngineer && (
-          <div className="flex flex-wrap gap-2">
-            <button
-              type="button"
-              onClick={() => setSection('dashboard')}
-              className={section === 'dashboard' ? 'btn-primary text-xs' : 'btn-secondary text-xs'}
-            >
-              Repair Work Orders ({workOrders.length})
-            </button>
+        {/* Top Mode Switcher */}
+        <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            onClick={() => setSection('dashboard')}
+            className={section === 'dashboard' ? 'btn-primary text-xs' : 'btn-secondary text-xs'}
+          >
+            Repair Work Orders ({workOrders.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setSection('team')}
+            className={section === 'team' ? 'btn-primary text-xs' : 'btn-secondary text-xs'}
+          >
+            Team Details
+          </button>
+          {isEngineer && (
             <button
               type="button"
               onClick={() => setSection('verifications')}
@@ -172,10 +183,38 @@ export default function WorkerPortal() {
             >
               Field Verification Tasks ({verificationReqs.filter((r) => r.status === 'pending').length} pending)
             </button>
-          </div>
-        )}
+          )}
+        </div>
 
-        {section === 'verifications' ? (
+        {section === 'team' ? (
+          <div className="card space-y-3 p-6 text-sm">
+            <h3 className="text-base font-bold text-white">Approved Repair Team Details</h3>
+            {approvedTeam ? (
+              <div className="grid gap-3 sm:grid-cols-2 text-xs">
+                <div className="rounded-lg border border-emerald-800/60 bg-[#071c12] p-3">
+                  <span className="text-emerald-300/70">Team Name</span>
+                  <p className="mt-0.5 font-bold text-white">{approvedTeam.name}</p>
+                </div>
+                <div className="rounded-lg border border-emerald-800/60 bg-[#071c12] p-3">
+                  <span className="text-emerald-300/70">Category</span>
+                  <p className="mt-0.5 font-bold text-white">{approvedTeam.category || 'Infrastructure Maintenance'}</p>
+                </div>
+                <div className="rounded-lg border border-emerald-800/60 bg-[#071c12] p-3">
+                  <span className="text-emerald-300/70">Service Area</span>
+                  <p className="mt-0.5 font-bold text-white">{approvedTeam.service_area || approvedTeam.base_locality}</p>
+                </div>
+                <div className="rounded-lg border border-emerald-800/60 bg-[#071c12] p-3">
+                  <span className="text-emerald-300/70">Job Capacity</span>
+                  <p className="mt-0.5 font-bold text-white">{approvedTeam.active_jobs_count} / {approvedTeam.capacity_jobs} active</p>
+                </div>
+              </div>
+            ) : (
+              <p className="text-xs text-emerald-200/75">
+                You are signed in as {profile?.full_name} ({profile?.role?.replace(/_/g, ' ')}).
+              </p>
+            )}
+          </div>
+        ) : section === 'verifications' ? (
           <div className="card p-5">
             <h3 className="mb-4 text-base font-bold text-white">Field Engineer Verification Requests</h3>
             {verificationReqs.length === 0 ? (
@@ -482,17 +521,16 @@ export default function WorkerPortal() {
 
             <div className="grid gap-3 sm:grid-cols-2">
               <div>
-                <label className="mb-1 block text-xs font-medium text-emerald-100">Before Photograph *</label>
+                <label className="mb-1 block text-xs font-medium text-emerald-100">Before Photograph (Optional)</label>
                 <input
                   type="file"
-                  required
                   accept="image/jpeg,image/png,image/webp"
                   className="input-field text-xs"
                   onChange={(e) => setBeforeFile(e.target.files?.[0] || null)}
                 />
               </div>
               <div>
-                <label className="mb-1 block text-xs font-medium text-emerald-100">After Photograph *</label>
+                <label className="mb-1 block text-xs font-medium text-emerald-100">After Repair Photograph *</label>
                 <input
                   type="file"
                   required
@@ -501,6 +539,17 @@ export default function WorkerPortal() {
                   onChange={(e) => setAfterFile(e.target.files?.[0] || null)}
                 />
               </div>
+            </div>
+
+            <div>
+              <label className="mb-1 block text-xs font-medium text-emerald-100">Materials Used (Optional)</label>
+              <input
+                type="text"
+                className="input-field"
+                placeholder="e.g., Cold-mix asphalt 50kg, tack coat"
+                value={materialsUsed}
+                onChange={(e) => setMaterialsUsed(e.target.value)}
+              />
             </div>
 
             <div>

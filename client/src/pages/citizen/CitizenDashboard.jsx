@@ -24,7 +24,7 @@ function getBadgeForPoints(points) {
 }
 
 export default function CitizenDashboard() {
-  const { profile } = useAuth();
+  const { profile, teamApplication, approvedTeam } = useAuth();
   const [reports, setReports] = useState([]);
   const [notifications, setNotifications] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -51,6 +51,33 @@ export default function CitizenDashboard() {
       subtitle={`Mangalore Civic Portal • ${profile?.locality || 'Mangalore'}`}
     >
       <div className="space-y-6">
+        {/* Repair Team Application / Suspension Banner */}
+        {(teamApplication || approvedTeam?.is_suspended) && (
+          <div
+            className={`card flex flex-wrap items-center justify-between gap-3 p-4 text-xs ${
+              teamApplication?.status === 'REJECTED' || teamApplication?.status === 'SUSPENDED' || approvedTeam?.is_suspended
+                ? 'border-red-500/70 bg-red-950/50 text-red-100'
+                : 'border-amber-500/70 bg-amber-950/40 text-amber-100'
+            }`}
+          >
+            <div>
+              <p className="font-bold">
+                {approvedTeam?.is_suspended || teamApplication?.status === 'SUSPENDED'
+                  ? `Repair Team Suspended: ${approvedTeam?.name || teamApplication?.team_name}`
+                  : `Repair Team Application (${teamApplication?.application_code}): ${teamApplication?.status}`}
+              </p>
+              {(teamApplication?.rejection_reason || teamApplication?.government_feedback || approvedTeam?.suspension_reason) && (
+                <p className="mt-0.5 opacity-90">
+                  Feedback: {approvedTeam?.suspension_reason || teamApplication?.rejection_reason || teamApplication?.government_feedback}
+                </p>
+              )}
+            </div>
+            <Link to="/citizen/register-team" className="btn-secondary py-1.5 text-xs">
+              View Application
+            </Link>
+          </div>
+        )}
+
         {/* Coastal Welcome Banner + 2 Action Cards matching Reference Image 1 */}
         <div className="relative overflow-hidden rounded-2xl border border-emerald-800/70 p-6 shadow-xl">
           <div

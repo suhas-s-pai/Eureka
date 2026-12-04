@@ -19,6 +19,7 @@ import inspectionRoutes from './routes/inspections.js';
 import operationsRoutes from './routes/operations.js';
 import citizenEngagementRoutes from './routes/citizenEngagement.js';
 import adminAndAnalyticsRoutes from './routes/adminAndAnalytics.js';
+import repairTeamRoutes from './routes/repairTeams.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -60,6 +61,7 @@ app.use('/api/reports', reportRoutes);
 app.use('/api/issues', issueRoutes);
 app.use('/api/intelligence', intelligenceRoutes);
 app.use('/api/inspections', inspectionRoutes);
+app.use('/api/repair-teams', repairTeamRoutes);
 app.use('/api', operationsRoutes);
 app.use('/api', citizenEngagementRoutes);
 app.use('/api', adminAndAnalyticsRoutes);

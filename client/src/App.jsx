@@ -7,12 +7,14 @@ import LandingPage from './pages/auth/LandingPage';
 import LoginPage from './pages/auth/LoginPage';
 import RegisterPage from './pages/auth/RegisterPage';
 import ForgotPasswordPage from './pages/auth/ForgotPasswordPage';
+import AuthCallbackPage from './pages/auth/AuthCallbackPage';
 
 import CitizenDashboard from './pages/citizen/CitizenDashboard';
 import ReportIssuePage from './pages/citizen/ReportIssuePage';
 import MyReportsPage from './pages/citizen/MyReportsPage';
 import NearbyIssuesPage from './pages/citizen/NearbyIssuesPage';
 import CitizenHelpPage from './pages/citizen/CitizenHelpPage';
+import RegisterRepairTeamPage from './pages/citizen/RegisterRepairTeamPage';
 import {
   FollowedLocationsPage,
   RewardsPage,
@@ -27,6 +29,7 @@ import InspectionsPage from './pages/government/InspectionsPage';
 import ResourcesAndSchedulePage from './pages/government/ResourcesAndSchedulePage';
 import WorkOrdersPage from './pages/government/WorkOrdersPage';
 import FieldEngineersPage from './pages/government/FieldEngineersPage';
+import TeamApprovalsPage from './pages/government/TeamApprovalsPage';
 import DepartmentsPage from './pages/government/DepartmentsPage';
 import AnalyticsPage from './pages/government/AnalyticsPage';
 import AdminUsersPage from './pages/government/AdminUsersPage';
@@ -52,6 +55,7 @@ export default function App() {
             <Route path="/login" element={<LoginPage />} />
             <Route path="/register" element={<RegisterPage />} />
             <Route path="/forgot-password" element={<ForgotPasswordPage />} />
+            <Route path="/auth/callback" element={<AuthCallbackPage />} />
             <Route path="/redirect" element={<RoleRedirect />} />
 
             {/* Interface 3: Citizen Portal */}
@@ -76,6 +80,14 @@ export default function App() {
               element={
                 <ProtectedRoute allowedRoles={['citizen']}>
                   <MyReportsPage />
+                </ProtectedRoute>
+              }
+            />
+            <Route
+              path="/citizen/register-team"
+              element={
+                <ProtectedRoute allowedRoles={['citizen']}>
+                  <RegisterRepairTeamPage />
                 </ProtectedRoute>
               }
             />
@@ -158,6 +170,14 @@ export default function App() {
               element={
                 <ProtectedRoute allowedRoles={GOV_ADMIN_ROLES}>
                   <FieldEngineersPage />
+                </ProtectedRoute>
+              }
+            />
+            <Route
+              path="/gov/team-approvals"
+              element={
+                <ProtectedRoute allowedRoles={GOV_ADMIN_ROLES}>
+                  <TeamApprovalsPage />
                 </ProtectedRoute>
               }
             />

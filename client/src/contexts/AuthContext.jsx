@@ -23,6 +23,8 @@ export function AuthProvider({ children }) {
   const [user, setUser] = useState(null);
   const [profile, setProfile] = useState(null);
   const [permissions, setPermissions] = useState([]);
+  const [teamApplication, setTeamApplication] = useState(null);
+  const [approvedTeam, setApprovedTeam] = useState(null);
   const [loading, setLoading] = useState(true);
 
   const loadBackendProfile = useCallback(async () => {
@@ -30,9 +32,15 @@ export function AuthProvider({ children }) {
       const { data } = await api.get('/auth/me');
       setProfile(data.data.profile);
       setPermissions(data.data.permissions || []);
+      setTeamApplication(data.data.team_application || null);
+      setApprovedTeam(data.data.approved_team || null);
+      return data.data;
     } catch {
       setProfile(null);
       setPermissions([]);
+      setTeamApplication(null);
+      setApprovedTeam(null);
+      return null;
     }
   }, []);
 
@@ -59,6 +67,8 @@ export function AuthProvider({ children }) {
       } else {
         setProfile(null);
         setPermissions([]);
+        setTeamApplication(null);
+        setApprovedTeam(null);
       }
       setLoading(false);
     });
@@ -71,6 +81,19 @@ export function AuthProvider({ children }) {
     const { data, error } = await supabase.auth.signInWithPassword({ email, password });
     if (error) throw error;
     await loadBackendProfile();
+    return data;
+  };
+
+  const signInWithGoogle = async () => {
+    if (!supabase) throw new Error('Supabase is not configured in client/.env');
+    const { data, error } = await supabase.auth.signInWithOAuth({
+      provider: 'google',
+      options: {
+        redirectTo: `${window.location.origin}/auth/callback`,
+        queryParams: { prompt: 'select_account' },
+      },
+    });
+    if (error) throw error;
     return data;
   };
 
@@ -100,11 +123,22 @@ export function AuthProvider({ children }) {
     setUser(null);
     setProfile(null);
     setPermissions([]);
+    setTeamApplication(null);
+    setApprovedTeam(null);
   };
 
-  const getDefaultRouteForRole = (role) => {
+  const getDefaultRouteForRole = (role, app = teamApplication, team = approvedTeam, prof = profile) => {
     if (GOV_ADMIN_ROLES.includes(role)) return '/gov';
-    if (WORKER_ROLES.includes(role)) return '/worker';
+
+    // Check suspended team / suspended worker account
+    if (prof?.account_status === 'suspended' || team?.is_suspended || app?.status === 'SUSPENDED') {
+      return '/citizen';
+    }
+
+    if (WORKER_ROLES.includes(role) || app?.status === 'APPROVED') {
+      return '/worker';
+    }
+
     return '/citizen';
   };
 
@@ -114,9 +148,12 @@ export function AuthProvider({ children }) {
         user,
         profile,
         permissions,
+        teamApplication,
+        approvedTeam,
         loading,
         isSupabaseConfigured,
         signIn,
+        signInWithGoogle,
         signUp,
         resetPassword,
         signOut,

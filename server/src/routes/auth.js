@@ -6,12 +6,33 @@ import { logAudit } from '../services/auditService.js';
 
 const router = express.Router();
 
-// Get authenticated user's profile and permissions
-router.get('/me', authenticate, async (req, res) => {
-  return sendSuccess(res, 'Authenticated profile retrieved', {
-    profile: req.profile,
-    permissions: ROLE_PERMISSIONS[req.profile.role] || [],
-  });
+// Get authenticated user's profile, permissions, and repair team application status
+router.get('/me', authenticate, async (req, res, next) => {
+  try {
+    const [{ data: teamApp }, { data: approvedTeam }] = await Promise.all([
+      supabaseAdmin
+        .from('repair_team_applications')
+        .select('*')
+        .eq('user_id', req.profile.id)
+        .order('created_at', { ascending: false })
+        .limit(1)
+        .maybeSingle(),
+      supabaseAdmin
+        .from('maintenance_teams')
+        .select('*, department:departments(id, name, code)')
+        .eq('leader_id', req.profile.id)
+        .maybeSingle(),
+    ]);
+
+    return sendSuccess(res, 'Authenticated profile retrieved', {
+      profile: req.profile,
+      permissions: ROLE_PERMISSIONS[req.profile.role] || [],
+      team_application: teamApp || null,
+      approved_team: approvedTeam || null,
+    });
+  } catch (err) {
+    return next(err);
+  }
 });
 
 // Get role-permission matrix

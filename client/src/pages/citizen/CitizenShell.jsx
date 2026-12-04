@@ -7,6 +7,7 @@ import {
   HelpCircle,
   MapPin,
   User,
+  Wrench,
 } from 'lucide-react';
 import PortalLayout from '../../layouts/PortalLayout';
 
@@ -14,6 +15,7 @@ const CITIZEN_NAV = [
   { to: '/citizen', label: 'Dashboard', icon: LayoutDashboard },
   { to: '/citizen/report', label: 'Report Issue', icon: PlusCircle },
   { to: '/citizen/my-reports', label: 'My Reports', icon: FileText },
+  { to: '/citizen/register-team', label: 'Register as Repair Team', icon: Wrench },
   { to: '/citizen/rewards', label: 'Rewards', icon: Award },
   { to: '/citizen/leaderboard', label: 'Leaderboard', icon: Trophy },
   { to: '/citizen/nearby', label: 'Nearby Map', icon: MapPin },

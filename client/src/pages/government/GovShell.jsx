@@ -8,6 +8,7 @@ import {
   BarChart3,
   Users,
   ScrollText,
+  UserCheck,
 } from 'lucide-react';
 import PortalLayout from '../../layouts/PortalLayout';
 import { useAuth } from '../../contexts/AuthContext';
@@ -21,7 +22,8 @@ export default function GovShell({ title, subtitle, incomingCount = 0, children 
     { to: '/gov/issues', label: 'Incoming Reports', icon: Inbox },
     { to: '/gov/intelligence', label: 'Assign & Manage', icon: GitPullRequest },
     { to: '/gov/engineers', label: 'Field Engineers', icon: UserCog },
-    { to: '/gov/work-orders', label: 'Work Orders', icon: Wrench },
+    { to: '/gov/team-approvals', label: 'Team Approvals', icon: UserCheck },
+    { to: '/gov/work-orders', label: 'Repair Verification', icon: Wrench },
     { to: '/gov/departments', label: 'Departments', icon: Building2 },
     { to: '/gov/analytics', label: 'Analytics', icon: BarChart3 },
   ];

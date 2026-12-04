@@ -62,17 +62,48 @@ export async function authenticate(req, res, next) {
       return sendError(res, 'Invalid or expired authentication token.', 401);
     }
 
-    const { data: profile, error: profileError } = await supabaseAdmin
+    let { data: profile, error: profileError } = await supabaseAdmin
       .from('profiles')
       .select('*')
       .eq('id', data.user.id)
-      .single();
+      .maybeSingle();
 
-    if (profileError || !profile) {
-      return sendError(res, 'User profile not found.', 403);
+    // Prevent duplicate profiles if user signed in via Google OAuth after email/password
+    if (!profile && data.user.email) {
+      const { data: byEmail } = await supabaseAdmin
+        .from('profiles')
+        .select('*')
+        .eq('email', data.user.email)
+        .maybeSingle();
+      profile = byEmail;
     }
 
-    if (profile.account_status !== 'active') {
+    // Auto-create citizen profile if missing (e.g., first-time OAuth before trigger)
+    if (!profile) {
+      const { data: created, error: createErr } = await supabaseAdmin
+        .from('profiles')
+        .insert({
+          id: data.user.id,
+          full_name:
+            data.user.user_metadata?.full_name ||
+            data.user.user_metadata?.name ||
+            data.user.email?.split('@')[0] ||
+            'Citizen',
+          email: data.user.email,
+          role: ROLES.CITIZEN,
+          locality: 'Mangalore',
+          account_status: 'active',
+        })
+        .select('*')
+        .single();
+
+      if (createErr) {
+        return sendError(res, 'Could not initialize user profile.', 403);
+      }
+      profile = created;
+    }
+
+    if (profile.account_status !== 'active' && !req.originalUrl.includes('/auth/me')) {
       return sendError(res, `Account is currently ${profile.account_status}. Contact an administrator.`, 403);
     }
 
