@@ -351,19 +351,11 @@ export default function ReportIssuePage() {
 
         {/* Step 1: GPS + Live Camera Capture Card */}
         <div className="card space-y-4 p-5 sm:p-6">
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-emerald-800/60 pb-3">
-            <div>
-              <h2 className="text-base font-bold text-white">1. Capture Live Photo &amp; GPS Location *</h2>
-              <p className="text-xs text-emerald-200/75">
-                Location permission is requested first, followed by live camera capture. Gallery uploads are disabled to improve evidence quality.
-              </p>
-            </div>
-            {phase === 'idle' && (
-              <button type="button" onClick={startLocationAndCameraFlow} className="btn-primary">
-                <Camera className="h-4 w-4" />
-                Open Camera
-              </button>
-            )}
+          <div className="border-b border-emerald-800/60 pb-3">
+            <h2 className="text-base font-bold text-white">1. Capture Live Photo &amp; GPS Location *</h2>
+            <p className="text-xs text-emerald-200/75">
+              Location permission is requested first, followed by live camera capture. Gallery uploads are disabled to improve evidence quality.
+            </p>
           </div>
 
           {phase === 'idle' && (
