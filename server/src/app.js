@@ -1,3 +1,4 @@
+
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -22,6 +23,7 @@ import adminAndAnalyticsRoutes from './routes/adminAndAnalytics.js';
 import repairTeamRoutes from './routes/repairTeams.js';
 import fieldEngineerAppRoutes from './routes/fieldEngineerApps.js';
 import communityVerificationRoutes from './routes/communityVerification.js';
+import jurisdictionRoutes from './routes/jurisdictions.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -36,12 +38,14 @@ app.use(
     referrerPolicy: { policy: 'strict-origin-when-cross-origin' },
   })
 );
+
 app.use(
   cors({
     origin: env.CLIENT_URL.split(',').map((u) => u.trim()),
     credentials: true,
   })
 );
+
 app.use(express.json({ limit: '2mb' }));
 app.use(express.urlencoded({ extended: true }));
 app.use(morgan(env.NODE_ENV === 'production' ? 'combined' : 'dev'));
@@ -67,6 +71,7 @@ app.use('/api/inspections', inspectionRoutes);
 app.use('/api/repair-teams', repairTeamRoutes);
 app.use('/api/field-engineer-applications', fieldEngineerAppRoutes);
 app.use('/api/community-verification', communityVerificationRoutes);
+app.use('/api/jurisdictions', jurisdictionRoutes);
 app.use('/api', operationsRoutes);
 app.use('/api', citizenEngagementRoutes);
 app.use('/api', adminAndAnalyticsRoutes);

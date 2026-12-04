@@ -8,11 +8,14 @@ import {
   ExternalLink,
   CheckCircle2,
   XCircle,
-  AlertTriangle,
   RefreshCw,
   RotateCcw,
   Send,
   X,
+  Bell,
+  Ruler,
+  ShieldAlert,
+  Wrench,
 } from 'lucide-react';
 import PortalLayout from '../../layouts/PortalLayout';
 import MapPicker from '../../components/MapPicker';
@@ -23,15 +26,16 @@ const STATUS_LABELS = {
   pending: { label: 'Assigned', cls: 'bg-sky-500/20 text-sky-300' },
   assigned: { label: 'Assigned', cls: 'bg-sky-500/20 text-sky-300' },
   in_progress: { label: 'Inspection In Progress', cls: 'bg-amber-500/20 text-amber-300' },
-  report_submitted: { label: 'Pending Government Verification', cls: 'bg-purple-500/20 text-purple-300' },
-  completed: { label: 'Pending Government Verification', cls: 'bg-purple-500/20 text-purple-300' },
+  report_submitted: { label: 'Pending Government Review', cls: 'bg-purple-500/20 text-purple-300' },
+  completed: { label: 'Pending Government Review', cls: 'bg-purple-500/20 text-purple-300' },
   approved: { label: 'Approved', cls: 'bg-emerald-500/20 text-emerald-300' },
-  rejected: { label: 'Rejected', cls: 'bg-red-500/20 text-red-300' },
+  rejected: { label: 'Re-Inspection Requested', cls: 'bg-red-500/20 text-red-300' },
 };
 
 export default function FieldEngineerPortal() {
   const toast = useToast();
   const [tasks, setTasks] = useState([]);
+  const [notifications, setNotifications] = useState([]);
   const [loading, setLoading] = useState(true);
   const [activeSection, setActiveSection] = useState('assigned'); // 'assigned' | 'upload'
   const [selectedTask, setSelectedTask] = useState(null);
@@ -47,8 +51,21 @@ export default function FieldEngineerPortal() {
   const [camError, setCamError] = useState(null);
   const [capturedFile, setCapturedFile] = useState(null);
   const [previewUrl, setPreviewUrl] = useState(null);
+  const [extraPhotos, setExtraPhotos] = useState([]);
 
   const [findings, setFindings] = useState('');
+  const [measurements, setMeasurements] = useState({
+    length_cm: '',
+    width_cm: '',
+    depth_cm: '',
+    affected_area_sqm: '',
+    severity_grade: 'high',
+  });
+  const [safetyConcerns, setSafetyConcerns] = useState('');
+  const [recommendedMethod, setRecommendedMethod] = useState('');
+  const [estimatedCost, setEstimatedCost] = useState('');
+  const [estimatedHours, setEstimatedHours] = useState('');
+  const [technicalNotes, setTechnicalNotes] = useState('');
   const [outcome, setOutcome] = useState('issue_confirmed');
   const [submitting, setSubmitting] = useState(false);
 
@@ -68,9 +85,14 @@ export default function FieldEngineerPortal() {
 
   const loadTasks = () => {
     setLoading(true);
-    api
-      .get('/inspections/requests')
-      .then((res) => setTasks(res.data.data.requests || []))
+    Promise.all([
+      api.get('/inspections/requests'),
+      api.get('/notifications').catch(() => ({ data: { data: { notifications: [] } } })),
+    ])
+      .then(([reqRes, notifRes]) => {
+        setTasks(reqRes.data.data.requests || []);
+        setNotifications(notifRes.data.data.notifications || []);
+      })
       .catch((err) => toast.error(err.message || 'Could not load assigned inspection tasks'))
       .finally(() => setLoading(false));
   };
@@ -100,7 +122,14 @@ export default function FieldEngineerPortal() {
     setCamError(null);
     setCapturedFile(null);
     setPreviewUrl(null);
+    setExtraPhotos([]);
     setFindings('');
+    setMeasurements({ length_cm: '', width_cm: '', depth_cm: '', affected_area_sqm: '', severity_grade: 'high' });
+    setSafetyConcerns('');
+    setRecommendedMethod('');
+    setEstimatedCost('');
+    setEstimatedHours('');
+    setTechnicalNotes('');
     setOutcome('issue_confirmed');
   };
 
@@ -151,13 +180,24 @@ export default function FieldEngineerPortal() {
       (err) => {
         setGpsLoading(false);
         if (err.code === 1) {
-          setGpsError('Location permission denied. Enable location access in browser settings and click Retry.');
+          setGpsError('Location permission denied. Enable location access in browser settings or use site coordinates check-in.');
         } else {
-          setGpsError('Unable to obtain GPS coordinates. Please move to an open area and retry.');
+          setGpsError('Unable to obtain GPS coordinates. Move to an open area and retry, or check in with site coordinates.');
         }
       },
       { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 }
     );
+  };
+
+  const useIssueCoordinatesCheckin = () => {
+    if (!selectedTask?.master_issue?.latitude || !selectedTask?.master_issue?.longitude) {
+      return toast.error('No site coordinates available on this task.');
+    }
+    const lat = Number(selectedTask.master_issue.latitude);
+    const lng = Number(selectedTask.master_issue.longitude);
+    setGpsData({ lat, lng, accuracy: 25, capturedAt: new Date().toISOString() });
+    setAddress(selectedTask.master_issue.address || selectedTask.master_issue.locality || `Lat ${lat}, Lng ${lng}`);
+    setGpsError(null);
   };
 
   const openCamera = async () => {
@@ -166,12 +206,12 @@ export default function FieldEngineerPortal() {
       return;
     }
     if (!window.isSecureContext) {
-      setCamError('Live camera requires HTTPS.');
+      setCamError('Live camera requires HTTPS. You may upload site photos directly below.');
       setCamPhase('error');
       return;
     }
     if (!navigator.mediaDevices?.getUserMedia) {
-      setCamError('Your browser does not support live camera capture.');
+      setCamError('Your browser does not support live camera capture. You may upload site photos directly below.');
       setCamPhase('error');
       return;
     }
@@ -189,8 +229,8 @@ export default function FieldEngineerPortal() {
       stopCameraTracks();
       setCamError(
         err.name === 'NotAllowedError'
-          ? 'Camera permission denied. Allow camera access and retry.'
-          : err.message || 'Camera unavailable on this device.'
+          ? 'Camera permission denied. Allow camera access or upload site photos directly below.'
+          : `${err.message || 'Camera unavailable on this device.'} You may upload site photos directly below.`
       );
       setCamPhase('error');
     }
@@ -226,12 +266,15 @@ export default function FieldEngineerPortal() {
     await openCamera();
   };
 
+  const hasPhotoEvidence = Boolean((capturedFile && camPhase === 'confirmed') || extraPhotos.length > 0);
+
   const handleSubmitInspection = async (e) => {
     e.preventDefault();
     if (!selectedTask) return toast.error('Select an assigned inspection task first.');
-    if (!gpsData) return toast.error('Step 1 (GPS Location) is required.');
-    if (!capturedFile || camPhase !== 'confirmed') return toast.error('Step 2 (Live Photograph) is required.');
-    if (findings.trim().length < 10) return toast.error('Please enter detailed inspection findings (min 10 characters).');
+    if (!gpsData) return toast.error('Step 1 (Site Location) is required.');
+    if (!hasPhotoEvidence) return toast.error('Step 2 (Site Photograph) is required.');
+    if (findings.trim().length < 10) return toast.error('Please enter detailed site observations (min 10 characters).');
+    if (recommendedMethod.trim().length < 3) return toast.error('Please enter a recommended repair method.');
 
     setSubmitting(true);
     try {
@@ -240,6 +283,12 @@ export default function FieldEngineerPortal() {
       fd.append('verification_request_id', selectedTask.id);
       fd.append('inspection_type', 'field');
       fd.append('physical_observations', findings.trim());
+      fd.append('recommended_method', recommendedMethod.trim());
+      if (safetyConcerns.trim()) fd.append('safety_concerns', safetyConcerns.trim());
+      if (technicalNotes.trim()) fd.append('technical_notes', technicalNotes.trim());
+      if (estimatedCost) fd.append('estimated_repair_cost', String(Number(estimatedCost)));
+      if (estimatedHours) fd.append('estimated_duration_hours', String(Number(estimatedHours)));
+      fd.append('damage_measurements', JSON.stringify(measurements));
       fd.append('inspection_outcome', outcome);
       fd.append('verification_result', outcome === 'issue_confirmed' ? 'verified' : 'rejected');
       fd.append('actual_latitude', String(gpsData.lat));
@@ -247,13 +296,18 @@ export default function FieldEngineerPortal() {
       fd.append('gps_accuracy_meters', String(gpsData.accuracy));
       fd.append('location_captured_at', gpsData.capturedAt);
       fd.append('reverse_geocoded_address', address);
-      fd.append('images', capturedFile);
+      if (capturedFile && camPhase === 'confirmed') {
+        fd.append('images', capturedFile);
+      }
+      for (const f of extraPhotos.slice(0, 4)) {
+        fd.append('images', f);
+      }
 
       const { data } = await api.post('/inspections', fd, {
         headers: { 'Content-Type': 'multipart/form-data' },
       });
 
-      toast.success(data.message || 'Inspection report submitted — Pending Government Verification');
+      toast.success(data.message || 'Technical inspection report submitted for government decision');
       resetInspectionForm();
       setSelectedTask(null);
       setActiveSection('assigned');
@@ -265,23 +319,41 @@ export default function FieldEngineerPortal() {
     }
   };
 
-  const navItems = [
-    { to: '/engineer', label: 'My Assigned Work', icon: Briefcase },
-  ];
+  const navItems = [{ to: '/engineer', label: 'My Assigned Work', icon: Briefcase }];
 
   const submittableTasks = tasks.filter((t) =>
     ['pending', 'assigned', 'in_progress', 'rejected'].includes(t.status)
   );
+  const unreadAssignNotifs = notifications.filter((n) => !n.is_read && n.type === 'verification');
 
   return (
     <PortalLayout
       title="Field Engineer Inspection Portal"
-      subtitle="Verify reported infrastructure conditions on site and submit findings for government review"
+      subtitle="Inspect assigned potholes on site, record measurements & safety concerns, and submit technical recommendations"
       navItems={navItems}
       badgeCounts={{ '/engineer': submittableTasks.length }}
     >
       <div className="space-y-6">
-        {/* Only Two Main Sections */}
+        {/* Assignment Notification Banner */}
+        {(unreadAssignNotifs.length > 0 || submittableTasks.length > 0) && (
+          <div className="card flex flex-wrap items-center justify-between gap-3 border-sky-500/60 bg-sky-950/30 p-4 text-xs">
+            <div className="flex items-start gap-3">
+              <Bell className="mt-0.5 h-4 w-4 shrink-0 text-sky-400" />
+              <div>
+                <p className="font-bold text-white">
+                  {submittableTasks.length} Active Inspection Assignment(s)
+                  {unreadAssignNotifs.length > 0 ? ` • ${unreadAssignNotifs.length} new notification(s)` : ''}
+                </p>
+                <p className="mt-0.5 text-sky-100/80">
+                  {unreadAssignNotifs[0]?.message ||
+                    'Visit the assigned site, capture measurements and photos, and submit your technical inspection report. Government authorizes repair separately.'}
+                </p>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Section Switcher */}
         <div className="flex flex-wrap gap-3 border-b border-emerald-800/60 pb-4">
           <button
             type="button"
@@ -300,7 +372,7 @@ export default function FieldEngineerPortal() {
             className={activeSection === 'upload' ? 'btn-primary' : 'btn-secondary'}
           >
             <Upload className="h-4 w-4" />
-            Upload Inspection Report
+            Submit Technical Inspection Report
           </button>
         </div>
 
@@ -351,8 +423,12 @@ export default function FieldEngineerPortal() {
                         </div>
 
                         <div className="rounded-lg border border-emerald-800/60 bg-[#071c12] p-3 text-xs text-emerald-100/90">
-                          <p><strong>Citizen Description:</strong> {issue.description}</p>
-                          <p className="mt-1"><strong>Gov Instructions:</strong> {task.instructions || task.reason}</p>
+                          <p>
+                            <strong>Citizen Description:</strong> {issue.description}
+                          </p>
+                          <p className="mt-1">
+                            <strong>Gov Instructions:</strong> {task.instructions || task.reason}
+                          </p>
                           <p className="mt-1 text-[11px] text-emerald-300/70">
                             Assigned: {new Date(task.created_at).toLocaleDateString()}
                             {task.deadline ? ` • Deadline: ${task.deadline}` : ''}
@@ -361,7 +437,7 @@ export default function FieldEngineerPortal() {
 
                         {task.status === 'rejected' && task.government_decision_reason && (
                           <div className="rounded-lg border border-red-500/50 bg-red-950/50 p-3 text-xs text-red-200">
-                            <strong>Government Rejection Reason:</strong> {task.government_decision_reason}
+                            <strong>Government Follow-up Request:</strong> {task.government_decision_reason}
                           </div>
                         )}
                       </div>
@@ -382,7 +458,11 @@ export default function FieldEngineerPortal() {
                             className="btn-primary py-1.5 text-xs"
                           >
                             <Play className="h-3.5 w-3.5" />
-                            {task.status === 'in_progress' ? 'Continue Inspection' : 'Start Inspection'}
+                            {task.status === 'in_progress'
+                              ? 'Continue Inspection'
+                              : task.status === 'rejected'
+                              ? 'Submit Follow-up Report'
+                              : 'Start Inspection'}
                           </button>
                         )}
                       </div>
@@ -394,7 +474,7 @@ export default function FieldEngineerPortal() {
           </div>
         )}
 
-        {/* SECTION B: UPLOAD INSPECTION REPORT */}
+        {/* SECTION B: TECHNICAL INSPECTION REPORT */}
         {activeSection === 'upload' && (
           <form onSubmit={handleSubmitInspection} className="mx-auto max-w-3xl space-y-6">
             <div className="card p-5">
@@ -423,15 +503,26 @@ export default function FieldEngineerPortal() {
             <div className="card space-y-3 p-5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <h3 className="text-sm font-bold text-white">Step 1 – Capture Location *</h3>
+                  <h3 className="text-sm font-bold text-white">Step 1 – Site Location Check-in *</h3>
                   <p className="text-xs text-emerald-200/75">
-                    Detect your on-site GPS coordinates before capturing inspection evidence.
+                    Detect your on-site GPS coordinates at the pothole location.
                   </p>
                 </div>
-                <button type="button" onClick={captureGps} disabled={gpsLoading} className="btn-primary text-xs">
-                  <MapPin className="h-3.5 w-3.5" />
-                  {gpsLoading ? 'Acquiring GPS...' : gpsData ? 'Refresh GPS' : 'Capture Location'}
-                </button>
+                <div className="flex flex-wrap gap-2">
+                  <button type="button" onClick={captureGps} disabled={gpsLoading} className="btn-primary text-xs">
+                    <MapPin className="h-3.5 w-3.5" />
+                    {gpsLoading ? 'Acquiring GPS...' : gpsData ? 'Refresh GPS' : 'Capture Location'}
+                  </button>
+                  {selectedTask?.master_issue?.latitude && !gpsData && (
+                    <button
+                      type="button"
+                      onClick={useIssueCoordinatesCheckin}
+                      className="btn-secondary text-xs"
+                    >
+                      Use Site Coordinates
+                    </button>
+                  )}
+                </div>
               </div>
 
               {gpsError && (
@@ -441,28 +532,23 @@ export default function FieldEngineerPortal() {
               )}
 
               {gpsData && (
-                <div className="space-y-2 rounded-lg border border-emerald-800/70 bg-[#071c12] p-3 text-xs">
+                <div className="space-y-1 rounded-lg border border-emerald-800/70 bg-[#071c12] p-3 text-xs">
                   <p className="font-bold text-white">{address || 'Resolving address...'}</p>
                   <p className="font-mono text-[11px] text-emerald-300">
                     Lat: {gpsData.lat}, Lng: {gpsData.lng} • Accuracy: ±{gpsData.accuracy}m • Captured:{' '}
                     {new Date(gpsData.capturedAt).toLocaleTimeString()}
                   </p>
-                  {gpsData.accuracy > 100 && (
-                    <p className="text-amber-300">
-                      GPS accuracy is low (±{gpsData.accuracy}m). Click Refresh GPS in an open area to retry.
-                    </p>
-                  )}
                 </div>
               )}
             </div>
 
-            {/* Step 2: Capture Photograph */}
+            {/* Step 2: Capture / Upload Site Photographs */}
             <div className="card space-y-3 p-5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <h3 className="text-sm font-bold text-white">Step 2 – Capture Photograph *</h3>
+                  <h3 className="text-sm font-bold text-white">Step 2 – Site Photographs *</h3>
                   <p className="text-xs text-emerald-200/75">
-                    Live on-site rear camera capture is required.
+                    Capture live rear camera evidence and/or upload additional site photographs.
                   </p>
                 </div>
                 {camPhase === 'idle' && (
@@ -474,7 +560,7 @@ export default function FieldEngineerPortal() {
               </div>
 
               {camPhase === 'error' && (
-                <div className="space-y-2 rounded-lg border border-red-500/50 bg-red-950/50 p-3 text-xs text-red-200">
+                <div className="space-y-2 rounded-lg border border-amber-500/50 bg-amber-950/40 p-3 text-xs text-amber-200">
                   <p>{camError}</p>
                   <button type="button" onClick={openCamera} className="btn-secondary text-xs">
                     <RefreshCw className="h-3.5 w-3.5" />
@@ -509,7 +595,11 @@ export default function FieldEngineerPortal() {
 
               {(camPhase === 'preview' || camPhase === 'confirmed') && previewUrl && (
                 <div className="space-y-3">
-                  <img src={previewUrl} alt="Inspection capture" className="max-h-72 w-full rounded-xl object-contain bg-black" />
+                  <img
+                    src={previewUrl}
+                    alt="Inspection capture"
+                    className="max-h-72 w-full rounded-xl bg-black object-contain"
+                  />
                   {camPhase === 'preview' ? (
                     <div className="flex justify-end gap-2">
                       <button type="button" onClick={handleRetake} className="btn-secondary text-xs">
@@ -518,7 +608,7 @@ export default function FieldEngineerPortal() {
                       </button>
                       <button type="button" onClick={() => setCamPhase('confirmed')} className="btn-primary text-xs">
                         <CheckCircle2 className="h-3.5 w-3.5" />
-                        Continue
+                        Confirm Photo
                       </button>
                     </div>
                   ) : (
@@ -535,30 +625,171 @@ export default function FieldEngineerPortal() {
                 </div>
               )}
 
+              <div>
+                <label className="mb-1 block text-xs font-medium text-emerald-100">
+                  Upload Site Photographs (up to 4 images)
+                </label>
+                <input
+                  type="file"
+                  multiple
+                  accept="image/jpeg,image/png,image/webp"
+                  className="input-field text-xs"
+                  onChange={(e) => setExtraPhotos(Array.from(e.target.files || []))}
+                />
+                {extraPhotos.length > 0 && (
+                  <p className="mt-1 text-[11px] text-emerald-300">{extraPhotos.length} photo(s) selected for upload.</p>
+                )}
+              </div>
+
               <canvas ref={canvasRef} className="hidden" />
             </div>
 
-            {/* Step 3 & 4: Inspection Findings & Result */}
+            {/* Step 3: Technical Assessment — Observations, Measurements, Safety & Method */}
             <div className="card space-y-4 p-5">
+              <h3 className="text-sm font-bold text-white">Step 3 – Technical Assessment &amp; Measurements</h3>
+
               <div>
-                <label className="mb-1.5 block text-sm font-bold text-white">
-                  Step 3 – Inspection Details *
-                </label>
+                <label className="mb-1 block text-xs font-medium text-emerald-100">Site Observations *</label>
                 <textarea
-                  rows={4}
+                  rows={3}
                   required
                   minLength={10}
                   className="input-field"
-                  placeholder="Describe the actual condition of the road, pothole, drainage, or other infrastructure at the assigned location."
+                  placeholder="Record surface condition, base failure, water pooling, traffic lane impact..."
                   value={findings}
                   onChange={(e) => setFindings(e.target.value)}
                 />
               </div>
 
+              <div className="rounded-xl border border-emerald-800/60 bg-[#071c12] p-3.5">
+                <p className="mb-2 flex items-center gap-1.5 text-xs font-bold text-emerald-300">
+                  <Ruler className="h-3.5 w-3.5" />
+                  Damage Measurements
+                </p>
+                <div className="grid gap-3 sm:grid-cols-5">
+                  <div>
+                    <label className="mb-1 block text-[11px] text-emerald-200/80">Length (cm)</label>
+                    <input
+                      type="number"
+                      min={0}
+                      className="input-field text-xs"
+                      value={measurements.length_cm}
+                      onChange={(e) => setMeasurements((m) => ({ ...m, length_cm: e.target.value }))}
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] text-emerald-200/80">Width (cm)</label>
+                    <input
+                      type="number"
+                      min={0}
+                      className="input-field text-xs"
+                      value={measurements.width_cm}
+                      onChange={(e) => setMeasurements((m) => ({ ...m, width_cm: e.target.value }))}
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] text-emerald-200/80">Depth (cm)</label>
+                    <input
+                      type="number"
+                      min={0}
+                      className="input-field text-xs"
+                      value={measurements.depth_cm}
+                      onChange={(e) => setMeasurements((m) => ({ ...m, depth_cm: e.target.value }))}
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] text-emerald-200/80">Area (sq.m)</label>
+                    <input
+                      type="number"
+                      step="0.1"
+                      min={0}
+                      className="input-field text-xs"
+                      value={measurements.affected_area_sqm}
+                      onChange={(e) => setMeasurements((m) => ({ ...m, affected_area_sqm: e.target.value }))}
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] text-emerald-200/80">Severity Grade</label>
+                    <select
+                      className="input-field text-xs"
+                      value={measurements.severity_grade}
+                      onChange={(e) => setMeasurements((m) => ({ ...m, severity_grade: e.target.value }))}
+                    >
+                      <option value="low">Low</option>
+                      <option value="moderate">Moderate</option>
+                      <option value="high">High</option>
+                      <option value="critical">Critical</option>
+                    </select>
+                  </div>
+                </div>
+              </div>
+
               <div>
-                <label className="mb-2 block text-sm font-bold text-white">
-                  Step 4 – Inspection Result *
+                <label className="mb-1 flex items-center gap-1.5 text-xs font-medium text-amber-200">
+                  <ShieldAlert className="h-3.5 w-3.5" />
+                  Safety Concerns Identified *
                 </label>
+                <textarea
+                  rows={2}
+                  required
+                  className="input-field"
+                  placeholder="e.g., Two-wheeler skid hazard near school crossing; needs barricades and night reflectors."
+                  value={safetyConcerns}
+                  onChange={(e) => setSafetyConcerns(e.target.value)}
+                />
+              </div>
+
+              <div>
+                <label className="mb-1 flex items-center gap-1.5 text-xs font-medium text-emerald-100">
+                  <Wrench className="h-3.5 w-3.5" />
+                  Recommended Repair Method *
+                </label>
+                <input
+                  type="text"
+                  required
+                  className="input-field"
+                  placeholder="e.g., Sub-base recompaction + hot-mix bituminous asphalt patching & edge sealing"
+                  value={recommendedMethod}
+                  onChange={(e) => setRecommendedMethod(e.target.value)}
+                />
+              </div>
+
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-emerald-100">Est. Repair Cost (INR)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    className="input-field"
+                    value={estimatedCost}
+                    onChange={(e) => setEstimatedCost(e.target.value)}
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-emerald-100">Est. Repair Duration (Hours)</label>
+                  <input
+                    type="number"
+                    min={1}
+                    className="input-field"
+                    value={estimatedHours}
+                    onChange={(e) => setEstimatedHours(e.target.value)}
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="mb-1 block text-xs font-medium text-emerald-100">Technical Notes (Optional)</label>
+                <textarea
+                  rows={2}
+                  className="input-field"
+                  placeholder="Drainage slope, utility line proximity, traffic diversion notes..."
+                  value={technicalNotes}
+                  onChange={(e) => setTechnicalNotes(e.target.value)}
+                />
+              </div>
+
+              <div>
+                <label className="mb-2 block text-sm font-bold text-white">Step 4 – Inspection Result *</label>
                 <div className="grid gap-3 sm:grid-cols-2">
                   <button
                     type="button"
@@ -574,7 +805,7 @@ export default function FieldEngineerPortal() {
                       Issue Confirmed
                     </p>
                     <p className="mt-1 opacity-80">
-                      The reported infrastructure issue exists at the inspected location.
+                      The reported pothole / infrastructure issue exists and requires government action.
                     </p>
                   </button>
 
@@ -592,20 +823,23 @@ export default function FieldEngineerPortal() {
                       Issue Not Found / Suspected Fake
                     </p>
                     <p className="mt-1 opacity-80">
-                      The reported issue could not be verified or the report appears inaccurate.
+                      The reported issue could not be verified at the inspected location.
                     </p>
                   </button>
                 </div>
               </div>
 
-              <div className="flex justify-end border-t border-emerald-800/60 pt-4">
+              <div className="flex items-center justify-between gap-3 border-t border-emerald-800/60 pt-4">
+                <p className="text-[11px] text-emerald-200/70">
+                  Government officials review this report to authorize a repair crew or external contractor.
+                </p>
                 <button
                   type="submit"
-                  disabled={submitting || !selectedTask || !gpsData || !capturedFile || camPhase !== 'confirmed'}
+                  disabled={submitting || !selectedTask || !gpsData || !hasPhotoEvidence}
                   className="btn-primary px-6 py-2.5"
                 >
                   <Send className="h-4 w-4" />
-                  {submitting ? 'Submitting...' : 'Submit Inspection Report'}
+                  {submitting ? 'Submitting...' : 'Submit Technical Report'}
                 </button>
               </div>
             </div>

@@ -1,0 +1,251 @@
+import { AppError } from '../utils/apiResponse.js';
+
+export const ACTIVE_REPAIR_REQUEST_STATUSES = [
+  'pending_team_response',
+  'accepted',
+  'quotation_submitted',
+  'quotation_approved',
+  'work_order_created',
+];
+
+export const ACTIVE_VERIFICATION_REQUEST_STATUSES = [
+  'pending',
+  'assigned',
+  'in_progress',
+  'in_review',
+  'report_submitted',
+];
+
+export const ACTIVE_WORK_ORDER_STATUSES = [
+  'awaiting_approval',
+  'work_order_created',
+  'assigned',
+  'accepted',
+  'in_progress',
+  'work_submitted',
+  'repair_completed',
+  'verification_pending',
+  'awaiting_repair_verification',
+  'awaiting_government_approval',
+];
+
+export const VERIFIED_STATUS_VALUES = ['official_verified', 'field_verified'];
+
+export function isPotholeIssue(issue) {
+  const slug = String(issue?.category?.slug || '').toLowerCase();
+  const name = String(issue?.category?.name || '').toLowerCase();
+  return slug === 'roads-potholes' || name.includes('pothole');
+}
+
+export function isIssueVerified(issue) {
+  if (!issue) return false;
+  if (VERIFIED_STATUS_VALUES.includes(issue.verification_status)) return true;
+  return [
+    'verified',
+    'prioritised',
+    'repair_requested',
+    'quotation_submitted',
+    'quotation_approved',
+    'inspection_assigned',
+    'inspection_submitted',
+    'work_order_created',
+    'assigned',
+    'in_progress',
+    'repair_completed',
+    'awaiting_repair_verification',
+    'resolved',
+    'reopened',
+  ].includes(issue.status);
+}
+
+/**
+ * Evaluate whether an issue already has active assignments and enforce duplicate prevention
+ * unless explicitly authorized with allowReassignment and a valid reason.
+ */
+export function evaluateDuplicateAssignment({
+  activeRepairRequests = [],
+  activeVerificationRequests = [],
+  activeWorkOrders = [],
+  allowReassignment = false,
+  reassignmentReason = '',
+}) {
+  const conflicts = [];
+  for (const r of activeRepairRequests) {
+    conflicts.push(`Repair Request ${r.request_code || r.id} (${r.status})`);
+  }
+  for (const v of activeVerificationRequests) {
+    conflicts.push(`Inspection ${v.request_code || v.id} (${v.status})`);
+  }
+  for (const w of activeWorkOrders) {
+    conflicts.push(`Work Order ${w.work_order_code || w.id} (${w.status})`);
+  }
+
+  if (conflicts.length === 0) {
+    return { hasConflicts: false, conflicts: [] };
+  }
+
+  if (!allowReassignment) {
+    throw new AppError(
+      `Duplicate active assignment prevented. Active assignment already exists: ${conflicts.join('; ')}. Authorize reassignment explicitly if needed.`,
+      409
+    );
+  }
+
+  if (!reassignmentReason || String(reassignmentReason).trim().length < 5) {
+    throw new AppError(
+      'An authorization reason (minimum 5 characters) is required to override an existing active assignment.',
+      400
+    );
+  }
+
+  return { hasConflicts: true, conflicts };
+}
+
+export async function checkAndHandleActiveAssignments({
+  db,
+  masterIssueId,
+  allowReassignment = false,
+  reassignmentReason = '',
+}) {
+  let activeRepairRequests = [];
+  try {
+    const { data } = await db
+      .from('repair_requests')
+      .select('id, request_code, status')
+      .eq('master_issue_id', masterIssueId)
+      .in('status', ACTIVE_REPAIR_REQUEST_STATUSES);
+    activeRepairRequests = data || [];
+  } catch {
+    // Graceful fallback if migration 010 table is not yet applied
+  }
+
+  const { data: activeVerificationRequests } = await db
+    .from('field_verification_requests')
+    .select('id, request_code, status')
+    .eq('master_issue_id', masterIssueId)
+    .in('status', ACTIVE_VERIFICATION_REQUEST_STATUSES);
+
+  const { data: activeWorkOrders } = await db
+    .from('work_orders')
+    .select('id, work_order_code, status')
+    .eq('master_issue_id', masterIssueId)
+    .in('status', ACTIVE_WORK_ORDER_STATUSES);
+
+  const result = evaluateDuplicateAssignment({
+    activeRepairRequests,
+    activeVerificationRequests: activeVerificationRequests || [],
+    activeWorkOrders: activeWorkOrders || [],
+    allowReassignment,
+    reassignmentReason,
+  });
+
+  if (result.hasConflicts && allowReassignment) {
+    if (activeRepairRequests.length > 0) {
+      await db
+        .from('repair_requests')
+        .update({ status: 'cancelled', quotation_review_notes: `Superseded: ${reassignmentReason.trim()}` })
+        .in('id', activeRepairRequests.map((r) => r.id));
+    }
+    if ((activeVerificationRequests || []).length > 0) {
+      await db
+        .from('field_verification_requests')
+        .update({ status: 'cancelled', government_decision_reason: `Superseded: ${reassignmentReason.trim()}` })
+        .in('id', activeVerificationRequests.map((v) => v.id));
+    }
+  }
+
+  return result;
+}
+
+export async function syncLinkedReportsStatus(db, masterIssueId, updates) {
+  if (!db || !masterIssueId) return;
+  try {
+    await db.from('reports').update(updates).eq('master_issue_id', masterIssueId);
+  } catch (err) {
+    console.warn('[WorkflowGuards] Failed to sync linked reports:', err?.message);
+  }
+}
+
+export async function notifyLinkedCitizens(db, masterIssueId, { title, message, type = 'info', metadata = {} }) {
+  if (!db || !masterIssueId) return;
+  try {
+    const { data: linkedReports } = await db
+      .from('reports')
+      .select('id, reporter_id')
+      .eq('master_issue_id', masterIssueId);
+
+    const seen = new Set();
+    for (const rpt of linkedReports || []) {
+      if (!rpt.reporter_id || seen.has(rpt.reporter_id)) continue;
+      seen.add(rpt.reporter_id);
+      await db.from('notifications').insert({
+        user_id: rpt.reporter_id,
+        title,
+        message,
+        type,
+        related_issue_id: masterIssueId,
+        related_report_id: rpt.id,
+        metadata,
+      });
+    }
+  } catch (err) {
+    console.warn('[WorkflowGuards] Citizen notification failed:', err?.message);
+  }
+}
+
+export async function notifyRoleUsers(db, roles, { title, message, type = 'info', relatedIssueId = null }) {
+  if (!db || !roles?.length) return;
+  try {
+    const { data: users } = await db
+      .from('profiles')
+      .select('id')
+      .in('role', roles)
+      .eq('account_status', 'active');
+
+    for (const u of users || []) {
+      await db.from('notifications').insert({
+        user_id: u.id,
+        title,
+        message,
+        type,
+        related_issue_id: relatedIssueId,
+      });
+    }
+  } catch (err) {
+    console.warn('[WorkflowGuards] Role notification failed:', err?.message);
+  }
+}
+
+export async function notifyTeamMembers(db, teamId, { title, message, type = 'repair', relatedIssueId = null }) {
+  if (!db || !teamId) return;
+  try {
+    const [{ data: members }, { data: team }] = await Promise.all([
+      db.from('team_members').select('user_id').eq('team_id', teamId),
+      db.from('maintenance_teams').select('leader_id').eq('id', teamId).maybeSingle(),
+    ]);
+
+    const userIds = new Set((members || []).map((m) => m.user_id).filter(Boolean));
+    if (team?.leader_id) userIds.add(team.leader_id);
+
+    for (const uid of userIds) {
+      await db.from('notifications').insert({
+        user_id: uid,
+        title,
+        message,
+        type,
+        related_issue_id: relatedIssueId,
+      });
+    }
+  } catch (err) {
+    console.warn('[WorkflowGuards] Team notification failed:', err?.message);
+  }
+}
+
+export async function userBelongsToTeam(db, userId, teamId) {
+  if (!db || !userId || !teamId) return false;
+  const [{ data: member }, { data: team }] = await Promise.all([
+    db.from('team_members').select('id').eq('team_id', teamId).eq('user_id', userId).maybeSingle(),
+    db.from('maintenance_teams').select('id, leader_id').eq('id', teamId).maybeSingle(),
+  ]);
+  return Boolean(member || team?.leader_id === userId);
+}

@@ -3,10 +3,16 @@ import multer from 'multer';
 import { v4 as uuidv4 } from 'uuid';
 import { authenticate, authorize, OFFICIAL_ROLES, ROLES } from '../middleware/auth.js';
 import { supabaseAdmin, createUserClient } from '../config/supabase.js';
-import { inspectionSchema } from '../validators/schemas.js';
+import { inspectionSchema, inspectionDecisionSchema } from '../validators/schemas.js';
 import { sendSuccess, AppError } from '../utils/apiResponse.js';
 import { assessMasterIssueRisk } from '../services/intelligenceEngine.js';
 import { logAudit } from '../services/auditService.js';
+import {
+  checkAndHandleActiveAssignments,
+  syncLinkedReportsStatus,
+  notifyLinkedCitizens,
+  notifyTeamMembers,
+} from '../services/workflowGuards.js';
 
 const router = express.Router();
 
@@ -80,14 +86,23 @@ router.get('/requests', authenticate, authorize(...OFFICIAL_ROLES), async (req, 
   }
 });
 
-// Government Admin/Officer creates Field Engineer Verification Request
+// Government Admin/Officer creates Field Engineer Verification / Inspection Request
 router.post(
   '/requests',
   authenticate,
   authorize(ROLES.GOVERNMENT_ADMIN, ROLES.DEPARTMENT_OFFICER),
   async (req, res, next) => {
     try {
-      const { master_issue_id, engineer_id, reason, instructions, deadline } = req.body;
+      const {
+        master_issue_id,
+        engineer_id,
+        reason,
+        instructions,
+        deadline,
+        execution_path,
+        allow_reassignment = false,
+        reassignment_reason = '',
+      } = req.body;
       if (!master_issue_id || !engineer_id || !reason) {
         throw new AppError('master_issue_id, engineer_id, and reason are required', 400);
       }
@@ -102,6 +117,21 @@ router.post(
       if (eng.account_status !== 'active') {
         throw new AppError(`Cannot assign: engineer account is ${eng.account_status}`, 400);
       }
+
+      const { data: issue } = await supabaseAdmin
+        .from('master_issues')
+        .select('id, issue_code, title, category:issue_categories(slug, name)')
+        .eq('id', master_issue_id)
+        .single();
+
+      if (!issue) throw new AppError('Master issue not found', 404);
+
+      const dupResult = await checkAndHandleActiveAssignments({
+        db: supabaseAdmin,
+        masterIssueId: master_issue_id,
+        allowReassignment: Boolean(allow_reassignment),
+        reassignmentReason: reassignment_reason,
+      });
 
       const { data: reqRow, error } = await supabaseAdmin
         .from('field_verification_requests')
@@ -119,30 +149,65 @@ router.post(
 
       if (error) throw error;
 
-      await supabaseAdmin
+      const isPotholePath = execution_path === 'field_engineer' || issue.category?.slug === 'roads-potholes';
+      const nextIssueStatus = isPotholePath ? 'inspection_assigned' : 'awaiting_verification';
+
+      const issueUpdatePayload = {
+        status: nextIssueStatus,
+        ...(isPotholePath
+          ? {
+              execution_path: 'field_engineer',
+              execution_path_selected_by: req.profile.id,
+              execution_path_selected_at: new Date().toISOString(),
+            }
+          : {}),
+      };
+
+      const { error: updErr } = await supabaseAdmin
         .from('master_issues')
-        .update({ status: 'awaiting_verification' })
+        .update(issueUpdatePayload)
         .eq('id', master_issue_id);
+
+      if (updErr && (updErr.code === '23514' || updErr.code === '42703')) {
+        await supabaseAdmin
+          .from('master_issues')
+          .update({ status: 'awaiting_verification' })
+          .eq('id', master_issue_id);
+      }
+
+      await syncLinkedReportsStatus(supabaseAdmin, master_issue_id, { status: nextIssueStatus });
 
       await supabaseAdmin.from('notifications').insert({
         user_id: engineer_id,
         title: `New Inspection Task Assigned (${reqRow.request_code || 'INS'})`,
-        message: `You have been assigned to inspect an infrastructure issue. Reason: ${reason}`,
+        message: `You have been assigned to inspect ${issue.issue_code} (${issue.title}). Reason: ${reason}`,
         type: 'verification',
         related_issue_id: master_issue_id,
       });
 
+      await notifyLinkedCitizens(supabaseAdmin, master_issue_id, {
+        title: `Field Engineer Assigned (${issue.issue_code})`,
+        message: `Field engineer ${eng.full_name} has been assigned to inspect your reported issue on site.`,
+        type: 'verification',
+      });
+
       await logAudit({
         user: req.profile,
-        action: 'FIELD_VERIFICATION_REQUESTED',
+        action: dupResult.hasConflicts ? 'FIELD_ENGINEER_REASSIGNED' : 'FIELD_VERIFICATION_REQUESTED',
         entityType: 'field_verification_request',
         entityId: reqRow.id,
         relatedIssueId: master_issue_id,
-        newValue: { engineer_id, engineer_name: eng.full_name, deadline },
-        reason,
+        newValue: {
+          engineer_id,
+          engineer_name: eng.full_name,
+          deadline,
+          execution_path: isPotholePath ? 'field_engineer' : 'standard',
+          superseded: dupResult.conflicts,
+        },
+        reason: reassignment_reason || reason,
       });
 
-      return sendSuccess(res, 'Field engineer verification request sent', { request: reqRow }, 201);
+      return sendSuccess(res, 'Field engineer inspection assignment sent', { request: reqRow }, 201);
     } catch (err) {
       return next(err);
     }
@@ -255,7 +320,7 @@ router.post(
         parsed.verification_result || (outcome === 'issue_confirmed' ? 'verified' : 'rejected');
 
       // Field Engineer cannot approve their own inspection — always pending_verification
-      const { data: inspection, error } = await db
+      let { data: inspection, error } = await db
         .from('inspections')
         .insert({
           master_issue_id: parsed.master_issue_id,
@@ -266,6 +331,8 @@ router.post(
           physical_observations: parsed.physical_observations,
           technical_notes: parsed.technical_notes || null,
           recommended_method: parsed.recommended_method || null,
+          safety_concerns: parsed.safety_concerns || null,
+          damage_measurements: parsed.damage_measurements || {},
           estimated_repair_cost: parsed.estimated_repair_cost ?? null,
           estimated_duration_hours: parsed.estimated_duration_hours ?? null,
           verification_result: verificationResult,
@@ -281,6 +348,36 @@ router.post(
         .select('*')
         .single();
 
+      if (error && error.code === '42703') {
+        const retry = await db
+          .from('inspections')
+          .insert({
+            master_issue_id: parsed.master_issue_id,
+            verification_request_id: parsed.verification_request_id || null,
+            inspector_id: req.profile.id,
+            inspector_role: req.profile.role,
+            inspection_type: parsed.inspection_type,
+            physical_observations: parsed.physical_observations,
+            technical_notes: parsed.technical_notes || null,
+            recommended_method: parsed.recommended_method || null,
+            estimated_repair_cost: parsed.estimated_repair_cost ?? null,
+            estimated_duration_hours: parsed.estimated_duration_hours ?? null,
+            verification_result: verificationResult,
+            inspection_outcome: outcome,
+            actual_latitude: parsed.actual_latitude ?? null,
+            actual_longitude: parsed.actual_longitude ?? null,
+            gps_accuracy_meters: parsed.gps_accuracy_meters ?? null,
+            location_captured_at: parsed.location_captured_at || new Date().toISOString(),
+            reverse_geocoded_address: parsed.reverse_geocoded_address || null,
+            government_review_status: 'pending_verification',
+            media_urls: mediaUrls,
+          })
+          .select('*')
+          .single();
+        inspection = retry.data;
+        error = retry.error;
+      }
+
       if (error) throw error;
 
       // Update task status to report_submitted
@@ -293,6 +390,14 @@ router.post(
             inspection_id: inspection.id,
           })
           .eq('id', parsed.verification_request_id);
+      }
+
+      const { error: issueUpdErr } = await supabaseAdmin
+        .from('master_issues')
+        .update({ status: 'inspection_submitted' })
+        .eq('id', parsed.master_issue_id);
+      if (!issueUpdErr) {
+        await syncLinkedReportsStatus(supabaseAdmin, parsed.master_issue_id, { status: 'inspection_submitted' });
       }
 
       // Notify Government Admins
@@ -428,6 +533,268 @@ router.patch(
         res,
         isApproved ? 'Inspection approved and issue updated' : 'Inspection rejected',
         { inspection: updatedInsp }
+      );
+    } catch (err) {
+      return next(err);
+    }
+  }
+);
+
+// Government Official makes post-inspection resolution decision:
+// 1. arrange_government_crew (creates work order & assigns government crew)
+// 2. hire_external_team (approves inspection & transitions to external repair team selection/request)
+// 3. request_reinspection (returns for another inspection or additional information)
+router.post(
+  '/:id/decision',
+  authenticate,
+  authorize(ROLES.GOVERNMENT_ADMIN, ROLES.DEPARTMENT_OFFICER),
+  async (req, res, next) => {
+    try {
+      const parsed = inspectionDecisionSchema.parse(req.body);
+      const { data: inspection, error: fetchErr } = await supabaseAdmin
+        .from('inspections')
+        .select('*, master_issue:master_issues(id, issue_code, title, description, department_id)')
+        .eq('id', req.params.id)
+        .single();
+
+      if (fetchErr || !inspection) throw new AppError('Inspection report not found', 404);
+      const issue = inspection.master_issue;
+      const now = new Date().toISOString();
+
+      if (parsed.decision === 'request_reinspection') {
+        if (!parsed.notes || parsed.notes.trim().length < 5) {
+          throw new AppError('Please explain what additional inspection or information is required (min 5 characters).', 400);
+        }
+
+        await supabaseAdmin
+          .from('inspections')
+          .update({
+            government_review_status: 'rejected',
+            government_rejection_reason: parsed.notes.trim(),
+            government_decision: 'request_reinspection',
+            government_decision_notes: parsed.notes.trim(),
+            government_decided_by: req.profile.id,
+            government_decided_at: now,
+            reviewed_by: req.profile.id,
+            reviewed_at: now,
+          })
+          .eq('id', inspection.id);
+
+        if (parsed.reassign_engineer_id && parsed.reassign_engineer_id !== inspection.inspector_id) {
+          if (inspection.verification_request_id) {
+            await supabaseAdmin
+              .from('field_verification_requests')
+              .update({
+                status: 'cancelled',
+                government_decision_reason: `Reassigned for further inspection: ${parsed.notes.trim()}`,
+                reviewed_by: req.profile.id,
+                reviewed_at: now,
+              })
+              .eq('id', inspection.verification_request_id);
+          }
+
+          await supabaseAdmin.from('field_verification_requests').insert({
+            master_issue_id: inspection.master_issue_id,
+            requested_by: req.profile.id,
+            engineer_id: parsed.reassign_engineer_id,
+            reason: `Follow-up inspection requested: ${parsed.notes.trim()}`,
+            instructions: parsed.instructions || parsed.notes.trim(),
+            status: 'assigned',
+          });
+
+          await supabaseAdmin.from('notifications').insert({
+            user_id: parsed.reassign_engineer_id,
+            title: `Follow-up Inspection Assigned (${issue.issue_code})`,
+            message: parsed.notes.trim(),
+            type: 'verification',
+            related_issue_id: inspection.master_issue_id,
+          });
+        } else {
+          if (inspection.verification_request_id) {
+            await supabaseAdmin
+              .from('field_verification_requests')
+              .update({
+                status: 'rejected',
+                government_decision_reason: parsed.notes.trim(),
+                reviewed_by: req.profile.id,
+                reviewed_at: now,
+              })
+              .eq('id', inspection.verification_request_id);
+          }
+
+          await supabaseAdmin.from('notifications').insert({
+            user_id: inspection.inspector_id,
+            title: `Additional Inspection Requested (${issue.issue_code})`,
+            message: parsed.notes.trim(),
+            type: 'verification',
+            related_issue_id: inspection.master_issue_id,
+          });
+        }
+
+        await supabaseAdmin
+          .from('master_issues')
+          .update({ status: 'inspection_assigned' })
+          .eq('id', inspection.master_issue_id);
+        await syncLinkedReportsStatus(supabaseAdmin, inspection.master_issue_id, { status: 'inspection_assigned' });
+
+        await logAudit({
+          user: req.profile,
+          action: 'INSPECTION_REINSPECTION_REQUESTED',
+          entityType: 'inspection',
+          entityId: inspection.id,
+          relatedIssueId: inspection.master_issue_id,
+          newValue: { decision: 'request_reinspection', reassign_engineer_id: parsed.reassign_engineer_id || null },
+          reason: parsed.notes.trim(),
+        });
+
+        return sendSuccess(res, 'Follow-up inspection / additional information requested', {
+          decision: 'request_reinspection',
+        });
+      }
+
+      // Otherwise: Inspection approved, authorize repair via Government Crew or External Team
+      await supabaseAdmin
+        .from('inspections')
+        .update({
+          government_review_status: 'approved',
+          government_decision: parsed.decision,
+          government_decision_notes: parsed.notes?.trim() || null,
+          government_decided_by: req.profile.id,
+          government_decided_at: now,
+          reviewed_by: req.profile.id,
+          reviewed_at: now,
+        })
+        .eq('id', inspection.id);
+
+      if (inspection.verification_request_id) {
+        await supabaseAdmin
+          .from('field_verification_requests')
+          .update({
+            status: 'approved',
+            government_decision_reason: parsed.notes?.trim() || `Approved (${parsed.decision.replace(/_/g, ' ')})`,
+            reviewed_by: req.profile.id,
+            reviewed_at: now,
+          })
+          .eq('id', inspection.verification_request_id);
+      }
+
+      await assessMasterIssueRisk(inspection.master_issue_id);
+
+      if (parsed.decision === 'hire_external_team') {
+        await supabaseAdmin
+          .from('master_issues')
+          .update({
+            verification_status: 'field_verified',
+            status: 'verified',
+            execution_path: 'hire_repair_team',
+          })
+          .eq('id', inspection.master_issue_id);
+        await syncLinkedReportsStatus(supabaseAdmin, inspection.master_issue_id, { status: 'verified' });
+
+        await logAudit({
+          user: req.profile,
+          action: 'INSPECTION_DECISION_HIRE_EXTERNAL_TEAM',
+          entityType: 'inspection',
+          entityId: inspection.id,
+          relatedIssueId: inspection.master_issue_id,
+          newValue: { decision: 'hire_external_team' },
+          reason: parsed.notes?.trim() || 'Authorized external repair team procurement post-inspection',
+        });
+
+        return sendSuccess(res, 'Technical inspection approved. Ready to select an approved external repair team.', {
+          decision: 'hire_external_team',
+        });
+      }
+
+      // decision === 'arrange_government_crew' -> Authorize repair & create Work Order
+      const { data: budget } = await supabaseAdmin
+        .from('budgets')
+        .select('id')
+        .eq('department_id', issue.department_id)
+        .maybeSingle();
+
+      const estimatedCost = parsed.estimated_cost ?? inspection.estimated_repair_cost ?? 25000;
+      const woStatus = parsed.team_id ? 'assigned' : 'work_order_created';
+
+      const { data: wo, error: woErr } = await supabaseAdmin
+        .from('work_orders')
+        .insert({
+          master_issue_id: inspection.master_issue_id,
+          department_id: issue.department_id,
+          budget_id: budget?.id || null,
+          inspection_id: inspection.id,
+          assignment_mode: 'government_crew',
+          created_by: req.profile.id,
+          approved_by: req.profile.id,
+          title: `Repair (${inspection.recommended_method || 'Engineer Recommended'}): ${issue.title}`,
+          work_description:
+            parsed.instructions ||
+            [inspection.recommended_method, inspection.physical_observations].filter(Boolean).join(' — '),
+          instructions: parsed.instructions || parsed.notes || inspection.technical_notes || null,
+          required_equipment: parsed.required_equipment || null,
+          estimated_cost: Number(estimatedCost),
+          approved_budget: Number(estimatedCost),
+          status: woStatus,
+          start_date: now.slice(0, 10),
+          target_completion_date: parsed.target_completion_date || null,
+        })
+        .select('*')
+        .single();
+
+      if (woErr) throw woErr;
+
+      if (parsed.team_id) {
+        await supabaseAdmin.from('work_order_assignments').insert({
+          work_order_id: wo.id,
+          team_id: parsed.team_id,
+          assigned_by: req.profile.id,
+          notes: parsed.notes || parsed.instructions || inspection.recommended_method,
+        });
+
+        await notifyTeamMembers(supabaseAdmin, parsed.team_id, {
+          title: `Government Repair Crew Assigned: ${wo.work_order_code}`,
+          message: `${issue.issue_code}: ${inspection.recommended_method || issue.title}.`,
+          type: 'repair',
+          relatedIssueId: inspection.master_issue_id,
+        });
+      }
+
+      await supabaseAdmin
+        .from('master_issues')
+        .update({
+          verification_status: 'field_verified',
+          execution_path: 'government_crew',
+          status: woStatus,
+        })
+        .eq('id', inspection.master_issue_id);
+      await syncLinkedReportsStatus(supabaseAdmin, inspection.master_issue_id, { status: woStatus });
+
+      await notifyLinkedCitizens(supabaseAdmin, inspection.master_issue_id, {
+        title: `Repair Work Order Created (${issue.issue_code})`,
+        message: `Following field inspection, government authorized repair work order ${wo.work_order_code}.`,
+        type: 'repair',
+      });
+
+      await logAudit({
+        user: req.profile,
+        action: 'INSPECTION_DECISION_GOVERNMENT_CREW_WORK_ORDER',
+        entityType: 'work_order',
+        entityId: wo.id,
+        relatedIssueId: inspection.master_issue_id,
+        newValue: {
+          inspection_id: inspection.id,
+          work_order_code: wo.work_order_code,
+          team_id: parsed.team_id || null,
+          estimated_cost: estimatedCost,
+        },
+        reason: parsed.notes?.trim() || 'Authorized government repair crew based on technical inspection report',
+      });
+
+      return sendSuccess(
+        res,
+        'Technical inspection approved and government repair work order created',
+        { decision: 'arrange_government_crew', work_order: wo },
+        201
       );
     } catch (err) {
       return next(err);

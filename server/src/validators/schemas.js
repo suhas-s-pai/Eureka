@@ -51,6 +51,21 @@ export const inspectionSchema = z.object({
   physical_observations: z.string().min(10, 'Inspection explanation must be at least 10 characters').max(2000),
   technical_notes: z.string().max(2000).optional().nullable(),
   recommended_method: z.string().max(500).optional().nullable(),
+  safety_concerns: z.string().max(1500).optional().nullable(),
+  damage_measurements: z
+    .union([
+      z.record(z.any()),
+      z.string().transform((val) => {
+        if (!val || !val.trim()) return {};
+        try {
+          return JSON.parse(val);
+        } catch {
+          return { raw: val };
+        }
+      }),
+    ])
+    .optional()
+    .default({}),
   estimated_repair_cost: z.coerce.number().min(0).optional().nullable(),
   estimated_duration_hours: z.coerce.number().int().min(1).optional().nullable(),
   inspection_outcome: z.enum(['issue_confirmed', 'issue_not_found']).optional(),
@@ -60,6 +75,56 @@ export const inspectionSchema = z.object({
   gps_accuracy_meters: z.coerce.number().min(0).max(50000).optional().nullable(),
   location_captured_at: z.string().optional().nullable(),
   reverse_geocoded_address: z.string().max(400).optional().nullable(),
+});
+
+export const verifyComplaintSchema = z.object({
+  decision: z.enum(['verify', 'reject', 'needs_info']),
+  notes: z.string().max(1000).optional().nullable(),
+});
+
+export const executionPathSchema = z.object({
+  execution_path: z.enum(['hire_repair_team', 'field_engineer', 'government_crew', 'standard']),
+});
+
+export const createRepairRequestSchema = z.object({
+  master_issue_id: z.string().uuid(),
+  team_id: z.string().uuid(),
+  scope_notes: z.string().min(5, 'Repair scope notes must be at least 5 characters').max(2000),
+  priority_note: z.string().max(500).optional().nullable(),
+  target_date: z.string().optional().nullable(),
+  quotation_required: z.boolean().optional().default(true),
+  allow_reassignment: z.boolean().optional().default(false),
+  reassignment_reason: z.string().max(1000).optional().nullable(),
+});
+
+export const respondRepairRequestSchema = z.object({
+  decision: z.enum(['accept', 'reject']),
+  note: z.string().max(1000).optional().nullable(),
+});
+
+export const submitQuotationSchema = z.object({
+  quoted_amount: z.coerce.number().min(0, 'Quoted amount must be zero or positive'),
+  estimated_duration_days: z.coerce.number().int().min(1).max(365),
+  proposed_method: z.string().min(5, 'Proposed repair method must be at least 5 characters').max(1500),
+  materials_breakdown: z.string().min(3, 'Materials breakdown is required').max(1500),
+  quotation_notes: z.string().max(1500).optional().nullable(),
+});
+
+export const reviewQuotationSchema = z.object({
+  decision: z.enum(['approve', 'reject']),
+  review_notes: z.string().max(1500).optional().nullable(),
+  target_completion_date: z.string().optional().nullable(),
+});
+
+export const inspectionDecisionSchema = z.object({
+  decision: z.enum(['arrange_government_crew', 'hire_external_team', 'request_reinspection']),
+  notes: z.string().max(1500).optional().nullable(),
+  team_id: z.string().uuid().optional().nullable(),
+  estimated_cost: z.coerce.number().min(0).optional().nullable(),
+  target_completion_date: z.string().optional().nullable(),
+  required_equipment: z.string().max(500).optional().nullable(),
+  instructions: z.string().max(2000).optional().nullable(),
+  reassign_engineer_id: z.string().uuid().optional().nullable(),
 });
 
 export const overridePrioritySchema = z.object({
@@ -144,4 +209,126 @@ export const citizenLocationSchema = z.object({
 
 export const communityVoteSchema = z.object({
   decision: z.enum(['APPROVE', 'REJECT']),
+});
+
+const geojsonObject = z.record(z.any());
+
+export const departmentUpsertSchema = z.object({
+  name: z.string().min(3).max(160),
+  code: z.string().min(3).max(40),
+  description: z.string().max(2000).optional().nullable(),
+  parent_authority: z.string().max(200).optional().nullable(),
+  department_category: z
+    .enum([
+      'roads_infrastructure',
+      'drainage_stormwater',
+      'solid_waste_sanitation',
+      'water_supply',
+      'streetlight_electrical',
+      'public_health',
+      'parks_public_spaces',
+      'traffic_transport',
+      'other_infrastructure',
+    ])
+    .optional(),
+  infrastructure_categories: z.array(z.string()).optional(),
+  responsibilities: z.string().max(4000).optional().nullable(),
+  head_officer_name: z.string().max(160).optional().nullable(),
+  contact_email: z.string().email().optional().nullable().or(z.literal('')),
+  contact_phone: z.string().max(30).optional().nullable(),
+  office_address: z.string().max(400).optional().nullable(),
+  working_hours: z.string().max(120).optional().nullable(),
+  escalation_authority: z.string().max(200).optional().nullable(),
+  authorized_officers: z.array(z.record(z.any())).optional(),
+  is_active: z.boolean().optional(),
+});
+
+export const jurisdictionUpsertSchema = z.object({
+  name: z.string().min(3).max(160),
+  code: z.string().min(2).max(40),
+  jurisdiction_type: z.enum(['ward', 'pvs', 'village', 'zone', 'highway_corridor', 'other_authority', 'port']),
+  authority_name: z.string().min(3).max(200),
+  locality_names: z.array(z.string()).optional(),
+  ward_number: z.string().max(20).optional().nullable(),
+  center_lat: z.coerce.number().min(12.5).max(13.5),
+  center_lng: z.coerce.number().min(74.4).max(75.5),
+  assigned_officer_name: z.string().max(160).optional().nullable(),
+  assigned_officer_contact: z.string().max(40).optional().nullable(),
+  responsible_department_id: z.string().uuid().optional().nullable(),
+  infrastructure_categories: z.array(z.string()).optional(),
+  overlap_notes: z.string().max(2000).optional().nullable(),
+  data_source: z.string().max(200).optional(),
+  official_verification_status: z
+    .enum(['pending_official_records', 'verified_official', 'disputed', 'pvs_expansion_unverified'])
+    .optional(),
+  is_active: z.boolean().optional(),
+  approval_status: z.enum(['draft', 'pending_review', 'approved', 'rejected']).optional(),
+  boundary_geojson: geojsonObject.optional().nullable(),
+});
+
+export const highwayUpsertSchema = z.object({
+  corridor_code: z.string().min(3).max(40),
+  highway_category: z.enum(['national', 'state', 'major_district', 'other']),
+  highway_number: z.string().min(2).max(40),
+  official_name: z.string().min(3).max(200),
+  start_location: z.string().max(160).optional().nullable(),
+  end_location: z.string().max(160).optional().nullable(),
+  alignment_geojson: geojsonObject,
+  buffer_meters: z.coerce.number().int().min(10).max(400).optional(),
+  maintaining_authority: z.string().min(3).max(200),
+  maintenance_division: z.string().max(200).optional().nullable(),
+  department_id: z.string().uuid().optional().nullable(),
+  contact_email: z.string().email().optional().nullable().or(z.literal('')),
+  contact_phone: z.string().max(30).optional().nullable(),
+  office_address: z.string().max(400).optional().nullable(),
+  ownership_certainty: z.enum(['mapped', 'uncertain', 'disputed']).optional(),
+  is_active: z.boolean().optional(),
+  data_source: z.string().max(200).optional(),
+});
+
+export const boundaryUploadSchema = z.object({
+  geojson: geojsonObject,
+  data_source: z.string().min(2).max(200),
+  change_note: z.string().max(500).optional().nullable(),
+});
+
+export const routeSuggestSchema = z.object({
+  latitude: z.coerce.number().min(12.5).max(13.5),
+  longitude: z.coerce.number().min(74.4).max(75.5),
+  category_id: z.string().uuid().optional().nullable(),
+});
+
+export const routingOverrideSchema = z.object({
+  department_id: z.string().uuid(),
+  jurisdiction_id: z.string().uuid().optional().nullable(),
+  highway_corridor_id: z.string().uuid().optional().nullable(),
+  reason: z.string().min(10).max(1000),
+});
+
+export const upsertBudgetSchema = z.object({
+  department_id: z.string().uuid(),
+  jurisdiction_id: z.string().uuid().optional().nullable(),
+  fiscal_year: z.string().min(4).max(20).default('2026-27'),
+  allocated_amount: z.coerce.number().min(0),
+});
+
+export const createExpenditureSchema = z.object({
+  budget_id: z.string().uuid(),
+  department_id: z.string().uuid(),
+  work_order_id: z.string().uuid().optional().nullable(),
+  master_issue_id: z.string().uuid().optional().nullable(),
+  category_id: z.string().uuid().optional().nullable(),
+  fiscal_year: z.string().min(4).max(20).default('2026-27'),
+  approved_amount: z.coerce.number().min(0),
+  paid_amount: z.coerce.number().min(0).optional().default(0),
+  expenditure_date: z.string().optional().nullable(),
+  payment_reference: z.string().max(120).optional().nullable(),
+  description: z.string().min(5).max(1000),
+});
+
+export const reviewExpenditureSchema = z.object({
+  action: z.enum(['approve', 'mark_paid', 'reject']),
+  paid_amount: z.coerce.number().min(0).optional(),
+  payment_reference: z.string().max(120).optional().nullable(),
+  notes: z.string().max(500).optional().nullable(),
 });

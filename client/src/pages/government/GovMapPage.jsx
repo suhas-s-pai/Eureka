@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import GovShell from './GovShell';
 import MapPicker from '../../components/MapPicker';
+import JurisdictionMap from '../../components/JurisdictionMap';
 import api from '../../services/api';
 import { DemoBadge } from '../../components/StatusBadge';
 
@@ -10,10 +11,16 @@ export default function GovMapPage() {
   const [categories, setCategories] = useState([]);
   const [categoryId, setCategoryId] = useState('');
   const [priority, setPriority] = useState('');
+  const [overlay, setOverlay] = useState(null);
+  const [layers, setLayers] = useState({ wards: true, other: true, highways: true, issues: true });
   const navigate = useNavigate();
 
   useEffect(() => {
     api.get('/reference/categories').then((res) => setCategories(res.data.data.categories || []));
+    api
+      .get('/jurisdictions/overview')
+      .then((res) => setOverlay(res.data.data))
+      .catch(() => setOverlay(null));
   }, []);
 
   useEffect(() => {
@@ -26,7 +33,7 @@ export default function GovMapPage() {
   return (
     <GovShell
       title="Mangalore Geographic Infrastructure Map"
-      subtitle="Spatial distribution of infrastructure hazards, risk levels, and repair status"
+      subtitle="Ward, authority and highway overlays with spatial distribution of hazards"
     >
       <div className="space-y-4">
         <div className="card flex flex-wrap items-center justify-between gap-3 p-4">
@@ -45,6 +52,17 @@ export default function GovMapPage() {
               <option value="medium">Medium</option>
               <option value="low">Low</option>
             </select>
+            {overlay &&
+              ['wards', 'other', 'highways', 'issues'].map((key) => (
+                <label key={key} className="flex items-center gap-1.5 text-xs capitalize text-emerald-100">
+                  <input
+                    type="checkbox"
+                    checked={layers[key]}
+                    onChange={(e) => setLayers((l) => ({ ...l, [key]: e.target.checked }))}
+                  />
+                  {key === 'other' ? 'PVS / other' : key}
+                </label>
+              ))}
           </div>
           <div className="flex items-center gap-2 text-xs text-stone-600">
             <DemoBadge />
@@ -52,12 +70,23 @@ export default function GovMapPage() {
           </div>
         </div>
 
-        <MapPicker
-          mode="issues"
-          issues={issues}
-          onSelectIssue={() => navigate('/gov/issues')}
-          heightClass="h-72 sm:h-96 lg:h-[540px]"
-        />
+        {overlay ? (
+          <JurisdictionMap
+            jurisdictions={overlay.jurisdictions || []}
+            highways={overlay.highways || []}
+            issues={issues}
+            layers={layers}
+            onSelectIssue={() => navigate('/gov/issues')}
+            heightClass="h-72 sm:h-96 lg:h-[540px]"
+          />
+        ) : (
+          <MapPicker
+            mode="issues"
+            issues={issues}
+            onSelectIssue={() => navigate('/gov/issues')}
+            heightClass="h-72 sm:h-96 lg:h-[540px]"
+          />
+        )}
       </div>
     </GovShell>
   );

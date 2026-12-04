@@ -13,6 +13,9 @@ import {
   ClipboardCheck,
   X,
   ArrowRight,
+  FileSpreadsheet,
+  XCircle,
+  Wrench,
 } from 'lucide-react';
 import PortalLayout from '../../layouts/PortalLayout';
 import MapPicker from '../../components/MapPicker';
@@ -25,20 +28,45 @@ export default function WorkerPortal({ defaultSection = 'dashboard' }) {
   const { profile, approvedTeam } = useAuth();
   const toast = useToast();
   const [workOrders, setWorkOrders] = useState([]);
+  const [repairRequests, setRepairRequests] = useState([]);
   const [verificationReqs, setVerificationReqs] = useState([]);
   const [activeTab, setActiveTab] = useState('assigned');
-  const [section, setSection] = useState(defaultSection); // 'dashboard' | 'verifications' | 'team'
+  const [section, setSection] = useState(defaultSection); // 'dashboard' | 'requests' | 'verifications' | 'team'
   const [loading, setLoading] = useState(true);
 
   // Modals
   const [locationModal, setLocationModal] = useState(null);
+
+  // Completion Proof Modal (Before, During, After)
   const [uploadModal, setUploadModal] = useState(null);
   const [beforeFile, setBeforeFile] = useState(null);
+  const [duringFile, setDuringFile] = useState(null);
   const [afterFile, setAfterFile] = useState(null);
   const [completionDesc, setCompletionDesc] = useState('');
   const [materialsUsed, setMaterialsUsed] = useState('');
   const [completionDate, setCompletionDate] = useState(new Date().toISOString().slice(0, 10));
   const [submitting, setSubmitting] = useState(false);
+
+  // Progress Update Modal
+  const [progressModal, setProgressModal] = useState(null);
+  const [progressPercent, setProgressPercent] = useState(50);
+  const [progressNote, setProgressNote] = useState('');
+  const [progressMaterials, setProgressMaterials] = useState('');
+  const [progressBefore, setProgressBefore] = useState(null);
+  const [progressDuring, setProgressDuring] = useState(null);
+  const [progressAfter, setProgressAfter] = useState(null);
+
+  // Repair Request Respond / Quotation Modal
+  const [respondTarget, setRespondTarget] = useState(null); // { rr, decision }
+  const [respondNote, setRespondNote] = useState('');
+  const [quoteModal, setQuoteModal] = useState(null);
+  const [quoteForm, setQuoteForm] = useState({
+    quoted_amount: '',
+    estimated_duration_days: 3,
+    proposed_method: '',
+    materials_breakdown: '',
+    quotation_notes: '',
+  });
 
   // Field Engineer Verification Submit Modal
   const [verifyModal, setVerifyModal] = useState(null);
@@ -52,10 +80,12 @@ export default function WorkerPortal({ defaultSection = 'dashboard' }) {
     setLoading(true);
     Promise.all([
       api.get('/work-orders').catch(() => ({ data: { data: { work_orders: [] } } })),
+      api.get('/repair-requests').catch(() => ({ data: { data: { repair_requests: [] } } })),
       api.get('/inspections/requests').catch(() => ({ data: { data: { requests: [] } } })),
     ])
-      .then(([woRes, reqRes]) => {
+      .then(([woRes, rrRes, reqRes]) => {
         setWorkOrders(woRes.data.data.work_orders || []);
+        setRepairRequests(rrRes.data.data.repair_requests || []);
         setVerificationReqs(reqRes.data.data.requests || []);
       })
       .finally(() => setLoading(false));
@@ -69,10 +99,14 @@ export default function WorkerPortal({ defaultSection = 'dashboard' }) {
   const pendingApprovalCount = workOrders.filter((w) =>
     ['awaiting_government_approval', 'awaiting_repair_verification', 'work_submitted'].includes(w.status)
   ).length;
+  const pendingRequestsCount = repairRequests.filter((r) =>
+    ['pending_team_response', 'accepted', 'quotation_rejected'].includes(r.status)
+  ).length;
 
   const filteredWOs = workOrders.filter((w) => {
     if (activeTab === 'in_progress') return w.status === 'in_progress';
-    if (activeTab === 'completed') return ['approved', 'resolved', 'awaiting_government_approval', 'awaiting_repair_verification'].includes(w.status);
+    if (activeTab === 'completed')
+      return ['approved', 'resolved', 'awaiting_government_approval', 'awaiting_repair_verification'].includes(w.status);
     return true;
   });
 
@@ -83,6 +117,91 @@ export default function WorkerPortal({ defaultSection = 'dashboard' }) {
       loadData();
     } catch (err) {
       toast.error(err.message);
+    }
+  };
+
+  const handleRespondRequest = async (e) => {
+    e.preventDefault();
+    if (!respondTarget) return;
+    if (respondTarget.decision === 'reject' && respondNote.trim().length < 5) {
+      return toast.error('Please enter a rejection reason (min 5 characters).');
+    }
+    setSubmitting(true);
+    try {
+      await api.post(`/repair-requests/${respondTarget.rr.id}/respond`, {
+        decision: respondTarget.decision,
+        note: respondNote.trim() || undefined,
+      });
+      toast.success(
+        respondTarget.decision === 'accept'
+          ? 'Repair request accepted! Submit your quotation to proceed.'
+          : 'Repair request rejected.'
+      );
+      setRespondTarget(null);
+      setRespondNote('');
+      loadData();
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleSubmitQuotation = async (e) => {
+    e.preventDefault();
+    if (!quoteModal) return;
+    setSubmitting(true);
+    try {
+      await api.post(`/repair-requests/${quoteModal.id}/quotation`, {
+        ...quoteForm,
+        quoted_amount: Number(quoteForm.quoted_amount),
+        estimated_duration_days: Number(quoteForm.estimated_duration_days),
+      });
+      toast.success('Quotation submitted for government approval.');
+      setQuoteModal(null);
+      setQuoteForm({
+        quoted_amount: '',
+        estimated_duration_days: 3,
+        proposed_method: '',
+        materials_breakdown: '',
+        quotation_notes: '',
+      });
+      loadData();
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleProgressSubmit = async (e) => {
+    e.preventDefault();
+    if (!progressModal) return;
+    setSubmitting(true);
+    try {
+      const fd = new FormData();
+      fd.append('progress_percent', String(progressPercent));
+      fd.append('status_note', progressNote.trim());
+      if (progressMaterials.trim()) fd.append('materials_used', progressMaterials.trim());
+      if (progressBefore) fd.append('before_image', progressBefore);
+      if (progressDuring) fd.append('during_image', progressDuring);
+      if (progressAfter) fd.append('after_image', progressAfter);
+
+      await api.post(`/work-orders/${progressModal.id}/progress`, fd, {
+        headers: { 'Content-Type': 'multipart/form-data' },
+      });
+      toast.success('Repair progress and site photos recorded.');
+      setProgressModal(null);
+      setProgressNote('');
+      setProgressMaterials('');
+      setProgressBefore(null);
+      setProgressDuring(null);
+      setProgressAfter(null);
+      loadData();
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -97,14 +216,16 @@ export default function WorkerPortal({ defaultSection = 'dashboard' }) {
       );
       fd.append('completion_date', completionDate);
       if (beforeFile) fd.append('before_image', beforeFile);
+      if (duringFile) fd.append('during_image', duringFile);
       if (afterFile) fd.append('after_image', afterFile);
 
       await api.post(`/work-orders/${uploadModal.id}/submit-completion`, fd, {
         headers: { 'Content-Type': 'multipart/form-data' },
       });
-      toast.success('Completion proof uploaded! Sent for Government approval.');
+      toast.success('Completion proof (before/during/after) uploaded! Sent for Government verification.');
       setUploadModal(null);
       setBeforeFile(null);
+      setDuringFile(null);
       setAfterFile(null);
       setCompletionDesc('');
       loadData();
@@ -153,10 +274,10 @@ export default function WorkerPortal({ defaultSection = 'dashboard' }) {
 
   return (
     <PortalLayout
-      title={isEngineer ? 'Field Engineer & Maintenance Portal' : 'My Assigned Works'}
-      subtitle="Work on your assigned issues, update progress and upload completion proof."
+      title={isEngineer ? 'Field Engineer & Maintenance Portal' : 'Repair Team & Maintenance Portal'}
+      subtitle="Respond to repair requests, submit quotations, update progress, and upload completion proof."
       navItems={navItems}
-      badgeCounts={{ '/worker#works': assignedCount + inProgressCount }}
+      badgeCounts={{ '/worker#works': assignedCount + inProgressCount + pendingRequestsCount }}
     >
       <div className="space-y-6">
         {/* Top Mode Switcher */}
@@ -167,6 +288,19 @@ export default function WorkerPortal({ defaultSection = 'dashboard' }) {
             className={section === 'dashboard' ? 'btn-primary text-xs' : 'btn-secondary text-xs'}
           >
             Repair Work Orders ({workOrders.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setSection('requests')}
+            className={section === 'requests' ? 'btn-primary text-xs' : 'btn-secondary text-xs'}
+          >
+            <FileSpreadsheet className="h-3.5 w-3.5" />
+            Repair Requests &amp; Quotations ({repairRequests.length})
+            {pendingRequestsCount > 0 && (
+              <span className="ml-1 rounded-full bg-amber-400 px-1.5 py-0.5 text-[10px] font-bold text-slate-950">
+                {pendingRequestsCount}
+              </span>
+            )}
           </button>
           <button
             type="button"
@@ -186,11 +320,119 @@ export default function WorkerPortal({ defaultSection = 'dashboard' }) {
           )}
         </div>
 
-        {section === 'team' ? (
+        {section === 'requests' ? (
+          <div className="card space-y-4 p-5">
+            <div>
+              <h3 className="text-base font-bold text-white">Incoming Repair Requests &amp; Quotations</h3>
+              <p className="text-xs text-emerald-200/75">
+                Accept or reject government repair requests, submit cost &amp; method quotations, and await approval.
+              </p>
+            </div>
+            {repairRequests.length === 0 ? (
+              <p className="rounded-lg border border-emerald-800/60 bg-[#071c12] p-6 text-center text-xs text-emerald-200/70">
+                No repair requests assigned to your team yet.
+              </p>
+            ) : (
+              <div className="space-y-3">
+                {repairRequests.map((rr) => (
+                  <div key={rr.id} className="rounded-xl border border-emerald-800/70 bg-[#071c12] p-4 text-xs">
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-mono font-bold text-emerald-400">{rr.request_code}</span>
+                          <span className="font-mono text-emerald-200/80">{rr.master_issue?.issue_code}</span>
+                          <PriorityBadge
+                            level={rr.master_issue?.priority_level}
+                            isEmergency={rr.master_issue?.is_emergency}
+                          />
+                        </div>
+                        <p className="mt-1 text-sm font-bold text-white">{rr.master_issue?.title}</p>
+                        <p className="text-emerald-200/75">
+                          Location: {rr.master_issue?.address || rr.master_issue?.locality || 'Mangalore'}
+                          {rr.target_date ? ` • Target Date: ${rr.target_date}` : ''}
+                        </p>
+                      </div>
+                      <StatusBadge status={rr.status} />
+                    </div>
+
+                    <p className="mt-2 rounded bg-[#04110b] p-2.5 text-emerald-100/90">
+                      <strong>Gov Scope Notes:</strong> {rr.scope_notes}
+                    </p>
+
+                    {rr.quoted_amount != null && (
+                      <div className="mt-2 rounded border border-emerald-900 bg-[#04110b] p-2.5 text-emerald-100/90">
+                        <p>
+                          <strong>Submitted Quotation:</strong> ₹{Number(rr.quoted_amount).toLocaleString()} •{' '}
+                          {rr.estimated_duration_days} day(s) • Method: {rr.proposed_method}
+                        </p>
+                        <p className="mt-0.5 text-emerald-200/75">Materials: {rr.materials_breakdown}</p>
+                      </div>
+                    )}
+
+                    {rr.quotation_review_notes && (
+                      <p className="mt-2 text-amber-300">
+                        <strong>Gov Review Notes:</strong> {rr.quotation_review_notes}
+                      </p>
+                    )}
+
+                    <div className="mt-3 flex flex-wrap justify-end gap-2">
+                      {rr.master_issue?.latitude && (
+                        <button
+                          type="button"
+                          onClick={() => setLocationModal(rr.master_issue)}
+                          className="btn-secondary py-1.5 text-xs"
+                        >
+                          <MapPin className="h-3.5 w-3.5" />
+                          View Site Map
+                        </button>
+                      )}
+                      {rr.status === 'pending_team_response' && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setRespondTarget({ rr, decision: 'reject' });
+                              setRespondNote('');
+                            }}
+                            className="btn-danger py-1.5 text-xs"
+                          >
+                            <XCircle className="h-3.5 w-3.5" />
+                            Reject Request
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setRespondTarget({ rr, decision: 'accept' });
+                              setRespondNote('Team available and ready to inspect/quote.');
+                            }}
+                            className="btn-primary py-1.5 text-xs"
+                          >
+                            <CheckCircle2 className="h-3.5 w-3.5" />
+                            Accept Request
+                          </button>
+                        </>
+                      )}
+                      {['accepted', 'quotation_rejected'].includes(rr.status) && (
+                        <button
+                          type="button"
+                          onClick={() => setQuoteModal(rr)}
+                          className="btn-primary py-1.5 text-xs"
+                        >
+                          <FileSpreadsheet className="h-3.5 w-3.5" />
+                          {rr.status === 'quotation_rejected' ? 'Resubmit Quotation' : 'Submit Quotation'}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        ) : section === 'team' ? (
           <div className="card space-y-3 p-6 text-sm">
             <h3 className="text-base font-bold text-white">Approved Repair Team Details</h3>
             {approvedTeam ? (
-              <div className="grid gap-3 sm:grid-cols-2 text-xs">
+              <div className="grid gap-3 text-xs sm:grid-cols-2">
                 <div className="rounded-lg border border-emerald-800/60 bg-[#071c12] p-3">
                   <span className="text-emerald-300/70">Team Name</span>
                   <p className="mt-0.5 font-bold text-white">{approvedTeam.name}</p>
@@ -205,7 +447,9 @@ export default function WorkerPortal({ defaultSection = 'dashboard' }) {
                 </div>
                 <div className="rounded-lg border border-emerald-800/60 bg-[#071c12] p-3">
                   <span className="text-emerald-300/70">Job Capacity</span>
-                  <p className="mt-0.5 font-bold text-white">{approvedTeam.active_jobs_count} / {approvedTeam.capacity_jobs} active</p>
+                  <p className="mt-0.5 font-bold text-white">
+                    {approvedTeam.active_jobs_count} / {approvedTeam.capacity_jobs} active
+                  </p>
                 </div>
               </div>
             ) : (
@@ -267,7 +511,7 @@ export default function WorkerPortal({ defaultSection = 'dashboard' }) {
           </div>
         ) : (
           <>
-            {/* 4 Worker KPI Cards matching Reference Image 1 */}
+            {/* 4 Worker KPI Cards */}
             <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
               <div className="card flex items-center gap-4 p-4">
                 <div className="flex h-11 w-11 items-center justify-center rounded-full bg-emerald-500/15 text-emerald-400">
@@ -358,13 +602,15 @@ export default function WorkerPortal({ defaultSection = 'dashboard' }) {
                         const thumb = wo.master_issue?.media?.[0]?.public_url;
                         return (
                           <tr key={wo.id} className="hover:bg-emerald-900/20">
-                            <td className="px-4 py-3 font-mono font-bold text-emerald-400">
-                              {wo.work_order_code}
-                            </td>
+                            <td className="px-4 py-3 font-mono font-bold text-emerald-400">{wo.work_order_code}</td>
                             <td className="px-4 py-3">
                               <div className="flex items-center gap-3">
                                 {thumb ? (
-                                  <img src={thumb} alt={wo.work_order_code} className="h-9 w-12 shrink-0 rounded object-cover" />
+                                  <img
+                                    src={thumb}
+                                    alt={wo.work_order_code}
+                                    className="h-9 w-12 shrink-0 rounded object-cover"
+                                  />
                                 ) : (
                                   <div className="flex h-9 w-12 shrink-0 items-center justify-center rounded bg-emerald-900/60 text-[10px]">
                                     {wo.master_issue?.issue_code}
@@ -400,7 +646,7 @@ export default function WorkerPortal({ defaultSection = 'dashboard' }) {
                               )}
                             </td>
                             <td className="px-4 py-3 text-right">
-                              <div className="inline-flex gap-1.5">
+                              <div className="inline-flex flex-wrap justify-end gap-1.5">
                                 {['assigned', 'accepted', 'work_order_created'].includes(wo.status) && (
                                   <button
                                     type="button"
@@ -411,6 +657,16 @@ export default function WorkerPortal({ defaultSection = 'dashboard' }) {
                                     Start Work
                                   </button>
                                 )}
+                                {['in_progress', 'assigned', 'rejected', 'reopened'].includes(wo.status) && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setProgressModal(wo)}
+                                    className="inline-flex items-center gap-1 rounded bg-amber-500 px-2.5 py-1 text-[11px] font-bold text-slate-950 hover:bg-amber-400"
+                                  >
+                                    <Wrench className="h-3 w-3" />
+                                    Update Progress
+                                  </button>
+                                )}
                                 {['in_progress', 'rejected', 'reopened', 'assigned'].includes(wo.status) && (
                                   <button
                                     type="button"
@@ -418,7 +674,7 @@ export default function WorkerPortal({ defaultSection = 'dashboard' }) {
                                     className="inline-flex items-center gap-1 rounded bg-sky-500 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-sky-400"
                                   >
                                     <Upload className="h-3 w-3" />
-                                    Upload Proof
+                                    Submit Completion
                                   </button>
                                 )}
                               </div>
@@ -432,18 +688,18 @@ export default function WorkerPortal({ defaultSection = 'dashboard' }) {
               </div>
             </div>
 
-            {/* Work Completion Flow Bar matching Reference Image 1 */}
+            {/* Work Completion Flow Bar */}
             <div className="card p-5">
               <p className="mb-4 text-xs font-bold uppercase tracking-wider text-emerald-400">
                 Work Completion Flow
               </p>
               <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
                 {[
-                  { title: 'Receive Work', sub: '(From Government)' },
-                  { title: 'Reach Location', sub: '(View on Map)' },
-                  { title: 'Do the Work', sub: '(Repair / Clean)' },
-                  { title: 'Upload Proof', sub: '(After Completion)' },
-                  { title: 'Await Approval', sub: '(By Government)' },
+                  { title: 'Accept & Quote', sub: '(Gov Approval)' },
+                  { title: 'Work Order', sub: '(Reach Location)' },
+                  { title: 'Repair & Progress', sub: '(Before / During Photos)' },
+                  { title: 'Completion Proof', sub: '(After Photos)' },
+                  { title: 'Gov Verification', sub: '(Mark Resolved)' },
                 ].map((step, i, arr) => (
                   <div key={step.title} className="flex items-center gap-3">
                     <div className="rounded-xl border border-emerald-800/70 bg-[#071c12] px-4 py-2.5 text-center">
@@ -473,7 +729,8 @@ export default function WorkerPortal({ defaultSection = 'dashboard' }) {
               </button>
             </div>
             <p className="text-xs text-emerald-200/80">
-              {locationModal.address || locationModal.locality} • Lat: {locationModal.latitude}, Lng: {locationModal.longitude}
+              {locationModal.address || locationModal.locality} • Lat: {locationModal.latitude}, Lng:{' '}
+              {locationModal.longitude}
             </p>
             <MapPicker
               mode="picker"
@@ -493,14 +750,238 @@ export default function WorkerPortal({ defaultSection = 'dashboard' }) {
         </div>
       )}
 
-      {/* Upload Work Completion Modal */}
+      {/* Respond to Repair Request Modal */}
+      {respondTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
+          <form onSubmit={handleRespondRequest} className="card w-full max-w-md space-y-4 p-6">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-bold text-white">
+                {respondTarget.decision === 'accept' ? 'Accept Repair Request' : 'Reject Repair Request'}:{' '}
+                {respondTarget.rr.request_code}
+              </h3>
+              <button type="button" onClick={() => setRespondTarget(null)}>
+                <X className="h-5 w-5 text-emerald-300" />
+              </button>
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-medium text-emerald-100">
+                {respondTarget.decision === 'reject' ? 'Rejection Reason *' : 'Response Note (Optional)'}
+              </label>
+              <textarea
+                rows={3}
+                required={respondTarget.decision === 'reject'}
+                minLength={respondTarget.decision === 'reject' ? 5 : 0}
+                className="input-field"
+                value={respondNote}
+                onChange={(e) => setRespondNote(e.target.value)}
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setRespondTarget(null)} className="btn-secondary">
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={submitting}
+                className={respondTarget.decision === 'accept' ? 'btn-primary' : 'btn-danger'}
+              >
+                {submitting ? 'Submitting...' : 'Confirm'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Submit Quotation Modal */}
+      {quoteModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
+          <form onSubmit={handleSubmitQuotation} className="card max-h-[90vh] w-full max-w-lg space-y-3 overflow-y-auto p-6">
+            <div className="flex items-start justify-between">
+              <div>
+                <span className="font-mono text-xs font-bold text-emerald-400">{quoteModal.request_code}</span>
+                <h3 className="text-base font-bold text-white">Submit Repair Quotation</h3>
+              </div>
+              <button type="button" onClick={() => setQuoteModal(null)}>
+                <X className="h-5 w-5 text-emerald-300" />
+              </button>
+            </div>
+
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div>
+                <label className="mb-1 block text-xs font-medium text-emerald-100">Quoted Amount (INR) *</label>
+                <input
+                  type="number"
+                  required
+                  min={0}
+                  className="input-field"
+                  value={quoteForm.quoted_amount}
+                  onChange={(e) => setQuoteForm((f) => ({ ...f, quoted_amount: e.target.value }))}
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-medium text-emerald-100">Est. Duration (Days) *</label>
+                <input
+                  type="number"
+                  required
+                  min={1}
+                  className="input-field"
+                  value={quoteForm.estimated_duration_days}
+                  onChange={(e) => setQuoteForm((f) => ({ ...f, estimated_duration_days: e.target.value }))}
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="mb-1 block text-xs font-medium text-emerald-100">Proposed Repair Method *</label>
+              <input
+                type="text"
+                required
+                minLength={5}
+                className="input-field"
+                placeholder="e.g., Saw-cut perimeter, tack coat, hot-mix asphalt compaction"
+                value={quoteForm.proposed_method}
+                onChange={(e) => setQuoteForm((f) => ({ ...f, proposed_method: e.target.value }))}
+              />
+            </div>
+
+            <div>
+              <label className="mb-1 block text-xs font-medium text-emerald-100">Materials Breakdown *</label>
+              <textarea
+                rows={2}
+                required
+                minLength={3}
+                className="input-field"
+                placeholder="e.g., 120 kg bituminous mix, aggregate sub-base, bitumen emulsion"
+                value={quoteForm.materials_breakdown}
+                onChange={(e) => setQuoteForm((f) => ({ ...f, materials_breakdown: e.target.value }))}
+              />
+            </div>
+
+            <div>
+              <label className="mb-1 block text-xs font-medium text-emerald-100">Additional Notes</label>
+              <textarea
+                rows={2}
+                className="input-field"
+                value={quoteForm.quotation_notes}
+                onChange={(e) => setQuoteForm((f) => ({ ...f, quotation_notes: e.target.value }))}
+              />
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button type="button" onClick={() => setQuoteModal(null)} className="btn-secondary">
+                Cancel
+              </button>
+              <button type="submit" disabled={submitting} className="btn-primary">
+                {submitting ? 'Submitting...' : 'Submit Quotation'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Update Repair Progress Modal (with Before / During / After Photos) */}
+      {progressModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
+          <form onSubmit={handleProgressSubmit} className="card max-h-[90vh] w-full max-w-lg space-y-3 overflow-y-auto p-6">
+            <div className="flex items-start justify-between">
+              <div>
+                <span className="font-mono text-xs font-bold text-amber-400">{progressModal.work_order_code}</span>
+                <h3 className="text-base font-bold text-white">Update Repair Progress</h3>
+              </div>
+              <button type="button" onClick={() => setProgressModal(null)}>
+                <X className="h-5 w-5 text-emerald-300" />
+              </button>
+            </div>
+
+            <div>
+              <label className="mb-1 block text-xs font-medium text-emerald-100">
+                Progress Percentage ({progressPercent}%)
+              </label>
+              <input
+                type="range"
+                min={5}
+                max={95}
+                step={5}
+                className="w-full accent-emerald-400"
+                value={progressPercent}
+                onChange={(e) => setProgressPercent(Number(e.target.value))}
+              />
+            </div>
+
+            <div>
+              <label className="mb-1 block text-xs font-medium text-emerald-100">Progress Update Note *</label>
+              <textarea
+                rows={2}
+                required
+                minLength={5}
+                className="input-field"
+                placeholder="e.g., Sub-base excavated and compacted; ready for asphalt laying..."
+                value={progressNote}
+                onChange={(e) => setProgressNote(e.target.value)}
+              />
+            </div>
+
+            <div>
+              <label className="mb-1 block text-xs font-medium text-emerald-100">Materials Used (comma-separated)</label>
+              <input
+                type="text"
+                className="input-field"
+                placeholder="e.g., Aggregate 40kg, Bitumen emulsion"
+                value={progressMaterials}
+                onChange={(e) => setProgressMaterials(e.target.value)}
+              />
+            </div>
+
+            <div className="grid gap-3 sm:grid-cols-3">
+              <div>
+                <label className="mb-1 block text-[11px] font-medium text-emerald-100">Before Photo</label>
+                <input
+                  type="file"
+                  accept="image/jpeg,image/png,image/webp"
+                  className="input-field text-[11px]"
+                  onChange={(e) => setProgressBefore(e.target.files?.[0] || null)}
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] font-medium text-emerald-100">During Repair Photo</label>
+                <input
+                  type="file"
+                  accept="image/jpeg,image/png,image/webp"
+                  className="input-field text-[11px]"
+                  onChange={(e) => setProgressDuring(e.target.files?.[0] || null)}
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] font-medium text-emerald-100">After Photo</label>
+                <input
+                  type="file"
+                  accept="image/jpeg,image/png,image/webp"
+                  className="input-field text-[11px]"
+                  onChange={(e) => setProgressAfter(e.target.files?.[0] || null)}
+                />
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button type="button" onClick={() => setProgressModal(null)} className="btn-secondary">
+                Cancel
+              </button>
+              <button type="submit" disabled={submitting} className="btn-primary">
+                {submitting ? 'Saving...' : 'Save Progress Update'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Upload Work Completion Modal (Before, During, After Photos) */}
       {uploadModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
           <form onSubmit={handleSubmitCompletion} className="card max-h-[90vh] w-full max-w-lg space-y-4 overflow-y-auto p-6">
             <div className="flex items-start justify-between">
               <div>
                 <span className="font-mono text-xs font-bold text-emerald-400">{uploadModal.work_order_code}</span>
-                <h3 className="text-base font-bold text-white">Upload Work Completion Proof</h3>
+                <h3 className="text-base font-bold text-white">Submit Repair Completion Evidence</h3>
               </div>
               <button type="button" onClick={() => setUploadModal(null)}>
                 <X className="h-5 w-5 text-emerald-300" />
@@ -519,9 +1000,9 @@ export default function WorkerPortal({ defaultSection = 'dashboard' }) {
               />
             </div>
 
-            <div className="grid gap-3 sm:grid-cols-2">
+            <div className="grid gap-3 sm:grid-cols-3">
               <div>
-                <label className="mb-1 block text-xs font-medium text-emerald-100">Before Photograph (Optional)</label>
+                <label className="mb-1 block text-xs font-medium text-emerald-100">Before Photo</label>
                 <input
                   type="file"
                   accept="image/jpeg,image/png,image/webp"
@@ -530,7 +1011,16 @@ export default function WorkerPortal({ defaultSection = 'dashboard' }) {
                 />
               </div>
               <div>
-                <label className="mb-1 block text-xs font-medium text-emerald-100">After Repair Photograph *</label>
+                <label className="mb-1 block text-xs font-medium text-emerald-100">During Repair Photo</label>
+                <input
+                  type="file"
+                  accept="image/jpeg,image/png,image/webp"
+                  className="input-field text-xs"
+                  onChange={(e) => setDuringFile(e.target.files?.[0] || null)}
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-medium text-emerald-100">After Repair Photo *</label>
                 <input
                   type="file"
                   required
@@ -567,7 +1057,7 @@ export default function WorkerPortal({ defaultSection = 'dashboard' }) {
                 Cancel
               </button>
               <button type="submit" disabled={submitting} className="btn-primary">
-                {submitting ? 'Uploading Proof...' : 'Submit for Govt. Approval'}
+                {submitting ? 'Uploading Proof...' : 'Submit for Govt. Verification'}
               </button>
             </div>
           </form>
