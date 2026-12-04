@@ -274,8 +274,12 @@ export default function ReportIssuePage() {
 
     setSubmitting(true);
     try {
-      const selectedCat = categories.find((c) => c.id === values.category_id);
-      const matchedOpt = ISSUE_TYPE_OPTIONS.find((o) => o.slug === selectedCat?.slug);
+      const selectedCat = categories.find(
+        (c) => c.id === values.category_id || c.slug === values.category_id
+      );
+      const matchedOpt = ISSUE_TYPE_OPTIONS.find(
+        (o) => o.slug === selectedCat?.slug || o.slug === values.category_id || o.label === values.category_id
+      );
       const derivedTitle = `${matchedOpt?.label || selectedCat?.name || 'Infrastructure Issue'} — ${geocodedLocality || 'Mangalore'}`;
 
       const formData = new FormData();

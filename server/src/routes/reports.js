@@ -10,6 +10,7 @@ import { analyzeEvidence } from '../services/aiEvidenceService.js';
 import { assessMasterIssueRisk } from '../services/intelligenceEngine.js';
 import { logAudit } from '../services/auditService.js';
 import { findAndNotifyNearbyCitizens } from '../services/communityVerificationService.js';
+import { resolveInfrastructureCategory } from '../services/categoryService.js';
 import { haversineDistanceMeters } from '../utils/geo.js';
 
 const router = express.Router();
@@ -32,17 +33,14 @@ router.post('/', authenticate, upload.array('images', 5), async (req, res, next)
     const parsed = createReportSchema.parse(req.body);
     const files = req.files || [];
 
-    // 1. Lookup category by UUID or slug
-    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
-      parsed.category_id
-    );
-    const { data: category, error: catErr } = await supabaseAdmin
-      .from('issue_categories')
-      .select('*')
-      .eq(isUuid ? 'id' : 'slug', parsed.category_id)
-      .single();
+    // 1. Lookup and validate category by UUID, canonical slug, or display label
+    const category = await resolveInfrastructureCategory({
+      db: supabaseAdmin,
+      accessToken: req.accessToken,
+      rawCategoryId: parsed.category_id,
+    });
 
-    if (catErr || !category) {
+    if (!category) {
       throw new AppError('Invalid infrastructure category selected.', 400);
     }
 
