@@ -18,11 +18,6 @@ import {
   CitizenProfilePage,
 } from './pages/citizen/CitizenEngagementPages';
 
-import {
-  TrafficPoliceHazardPage,
-  TrafficPoliceNearbyPage,
-} from './pages/traffic-police/TrafficPolicePortal';
-
 import GovDashboard from './pages/government/GovDashboard';
 import IntelligenceQueuePage from './pages/government/IntelligenceQueuePage';
 import IssueManagementPage from './pages/government/IssueManagementPage';
@@ -35,7 +30,7 @@ import AnalyticsPage from './pages/government/AnalyticsPage';
 import AdminUsersPage from './pages/government/AdminUsersPage';
 import AuditLogsPage from './pages/government/AuditLogsPage';
 
-const GOV_ROLES = OFFICIAL_ROLES.filter((r) => r !== 'traffic_police');
+const GOV_ROLES = OFFICIAL_ROLES;
 
 function RoleRedirect() {
   const { profile, loading, getDefaultRouteForRole } = useAuth();
@@ -111,24 +106,6 @@ export default function App() {
               element={
                 <ProtectedRoute allowedRoles={['citizen']}>
                   <CitizenProfilePage />
-                </ProtectedRoute>
-              }
-            />
-
-            {/* Traffic Police Portal */}
-            <Route
-              path="/traffic-police"
-              element={
-                <ProtectedRoute allowedRoles={['traffic_police']}>
-                  <TrafficPoliceHazardPage />
-                </ProtectedRoute>
-              }
-            />
-            <Route
-              path="/traffic-police/nearby"
-              element={
-                <ProtectedRoute allowedRoles={['traffic_police']}>
-                  <TrafficPoliceNearbyPage />
                 </ProtectedRoute>
               }
             />

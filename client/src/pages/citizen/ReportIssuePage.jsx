@@ -1,31 +1,49 @@
 import { useEffect, useState } from 'react';
 import { useForm } from 'react-hook-form';
-import { Crosshair, Upload, CheckCircle2, AlertTriangle, Send, BrainCircuit } from 'lucide-react';
+import {
+  Crosshair,
+  Upload,
+  CheckCircle2,
+  AlertTriangle,
+  Send,
+  BrainCircuit,
+  X,
+  MapPin,
+  Camera,
+  FileText,
+  Layers,
+} from 'lucide-react';
 import CitizenShell from './CitizenShell';
 import MapPicker from '../../components/MapPicker';
 import api from '../../services/api';
 import { useToast } from '../../contexts/ToastContext';
 import { PriorityBadge } from '../../components/StatusBadge';
 
-export default function ReportIssuePage({ isTrafficPolice = false, WrapperComponent = CitizenShell }) {
+export default function ReportIssuePage() {
   const toast = useToast();
   const [categories, setCategories] = useState([]);
   const [position, setPosition] = useState({ lat: 12.8698, lng: 74.843 });
   const [files, setFiles] = useState([]);
+  const [previews, setPreviews] = useState([]);
   const [submitting, setSubmitting] = useState(false);
   const [result, setResult] = useState(null);
 
   const {
     register,
     handleSubmit,
+    watch,
+    setValue,
     reset,
     formState: { errors },
   } = useForm({
     defaultValues: {
+      category_id: '',
       severity_observation: 'moderate',
       locality: 'Hampankatta',
     },
   });
+
+  const selectedCategoryId = watch('category_id');
 
   useEffect(() => {
     api
@@ -33,6 +51,12 @@ export default function ReportIssuePage({ isTrafficPolice = false, WrapperCompon
       .then((res) => setCategories(res.data.data.categories || []))
       .catch(() => toast.error('Could not load infrastructure categories'));
   }, []);
+
+  useEffect(() => {
+    return () => {
+      previews.forEach((url) => URL.revokeObjectURL(url));
+    };
+  }, [previews]);
 
   const captureGPS = () => {
     if (!navigator.geolocation) {
@@ -64,7 +88,16 @@ export default function ReportIssuePage({ isTrafficPolice = false, WrapperCompon
       }
       valid.push(f);
     }
-    setFiles(valid.slice(0, 5));
+    const merged = [...files, ...valid].slice(0, 5);
+    previews.forEach((url) => URL.revokeObjectURL(url));
+    setFiles(merged);
+    setPreviews(merged.map((f) => URL.createObjectURL(f)));
+  };
+
+  const removeFile = (idx) => {
+    URL.revokeObjectURL(previews[idx]);
+    setFiles((prev) => prev.filter((_, i) => i !== idx));
+    setPreviews((prev) => prev.filter((_, i) => i !== idx));
   };
 
   const onSubmit = async (values) => {
@@ -92,7 +125,9 @@ export default function ReportIssuePage({ isTrafficPolice = false, WrapperCompon
       setResult(data.data);
       toast.success(data.message);
       reset();
+      previews.forEach((url) => URL.revokeObjectURL(url));
       setFiles([]);
+      setPreviews([]);
     } catch (err) {
       toast.error(err.message || 'Failed to submit report');
     } finally {
@@ -101,16 +136,38 @@ export default function ReportIssuePage({ isTrafficPolice = false, WrapperCompon
   };
 
   return (
-    <WrapperComponent
-      title={isTrafficPolice ? 'Report Traffic & Road Hazard' : 'Report Infrastructure Issue'}
-      subtitle="Geotagged evidence submission with duplicate consolidation & AI-assisted preliminary analysis"
+    <CitizenShell
+      title="Report an Infrastructure Issue"
+      subtitle="Guided geotagged evidence submission with duplicate consolidation & AI-assisted analysis"
     >
       <div className="mx-auto max-w-4xl space-y-6">
+        {/* Step Overview Bar */}
+        <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+          {[
+            { icon: Layers, label: '1. Category' },
+            { icon: Camera, label: '2. Evidence Photos' },
+            { icon: MapPin, label: '3. GPS / Map Pin' },
+            { icon: FileText, label: '4. Hazard Details' },
+          ].map((s) => {
+            const Icon = s.icon;
+            return (
+              <div
+                key={s.label}
+                className="flex items-center gap-2 rounded-xl border border-stone-200 bg-white px-3 py-2.5 text-xs font-semibold text-forest-900 shadow-2xs"
+              >
+                <Icon className="h-4 w-4 shrink-0 text-forest-700" />
+                <span className="truncate">{s.label}</span>
+              </div>
+            );
+          })}
+        </div>
+
+        {/* Submission Result Banner */}
         {result && (
           <div className="card border-forest-300 bg-forest-50 p-6">
             <div className="flex items-start gap-3">
               <CheckCircle2 className="mt-0.5 h-6 w-6 shrink-0 text-forest-800" />
-              <div className="flex-1 space-y-2">
+              <div className="flex-1 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <h3 className="text-base font-bold text-forest-950">
                     Report {result.report.report_code} Submitted
@@ -150,7 +207,7 @@ export default function ReportIssuePage({ isTrafficPolice = false, WrapperCompon
                   <div className="flex items-start gap-2 rounded-lg border border-stone-200 bg-white p-3 text-xs text-stone-700">
                     <BrainCircuit className="mt-0.5 h-4 w-4 shrink-0 text-forest-700" />
                     <div>
-                      <p className="font-semibold">
+                      <p className="font-semibold capitalize">
                         Preliminary Evidence Check ({result.evidence_analysis.outcome.replace(/_/g, ' ')})
                       </p>
                       <p>{result.evidence_analysis.summary}</p>
@@ -169,44 +226,76 @@ export default function ReportIssuePage({ isTrafficPolice = false, WrapperCompon
           </div>
         )}
 
-        <form onSubmit={handleSubmit(onSubmit)} className="card space-y-6 p-6">
-          {/* Step 1: Category */}
+        <form onSubmit={handleSubmit(onSubmit)} className="card space-y-6 p-5 sm:p-7">
+          {/* Step 1: Visual Category Picker */}
           <div>
-            <label className="mb-1.5 block text-sm font-semibold text-charcoal">
-              1. Infrastructure Category *
+            <label className="mb-2 block text-sm font-semibold text-charcoal">
+              1. Select Infrastructure Category *
             </label>
-            <select
-              className="input-field"
-              {...register('category_id', { required: 'Please select a category' })}
-            >
-              <option value="">Select category...</option>
-              {categories.map((cat) => (
-                <option key={cat.id} value={cat.id}>
-                  {cat.name}
-                </option>
-              ))}
-            </select>
-            {errors.category_id && <p className="mt-1 text-xs text-red-600">{errors.category_id.message}</p>}
+            <input type="hidden" {...register('category_id', { required: 'Please select a category' })} />
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+              {categories.map((cat) => {
+                const active = selectedCategoryId === cat.id;
+                return (
+                  <button
+                    key={cat.id}
+                    type="button"
+                    onClick={() => setValue('category_id', cat.id, { shouldValidate: true })}
+                    className={`flex items-center justify-between rounded-xl border px-3.5 py-2.5 text-left text-xs font-medium transition-all ${
+                      active
+                        ? 'border-forest-800 bg-forest-50 text-forest-950 ring-1 ring-forest-800'
+                        : 'border-stone-200 bg-white text-charcoal hover:border-forest-400'
+                    }`}
+                  >
+                    <span className="pr-2">{cat.name}</span>
+                    {cat.emergency_capable && (
+                      <span className="shrink-0 rounded bg-red-50 px-1.5 py-0.5 text-[10px] font-semibold text-red-700">
+                        SOS
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+            {errors.category_id && <p className="mt-1.5 text-xs text-red-600">{errors.category_id.message}</p>}
           </div>
 
-          {/* Step 2: Photographs */}
+          {/* Step 2: Photographs with Preview */}
           <div>
-            <label className="mb-1.5 block text-sm font-semibold text-charcoal">
+            <label className="mb-2 block text-sm font-semibold text-charcoal">
               2. Upload Evidence Photographs (Max 5 images, 5MB each)
             </label>
-            <label className="flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed border-stone-300 bg-stone-50 px-4 py-6 text-center transition-colors hover:border-forest-600 hover:bg-forest-50/40">
+            <label className="flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed border-stone-300 bg-stone-50/70 px-4 py-6 text-center transition-colors hover:border-forest-600 hover:bg-forest-50/40">
               <Upload className="h-6 w-6 text-forest-700" />
               <span className="mt-2 text-sm font-medium text-charcoal">
-                Click to select JPEG, PNG, or WEBP photos
+                Tap or click to attach JPEG, PNG, or WEBP photos
               </span>
               <span className="mt-0.5 text-xs text-stone-500">
-                {files.length > 0 ? `${files.length} file(s) selected: ${files.map((f) => f.name).join(', ')}` : 'Clear photos improve evidence confidence'}
+                Clear photos improve evidence confidence &amp; speed up verification
               </span>
               <input type="file" multiple accept="image/jpeg,image/png,image/webp" className="hidden" onChange={handleFileChange} />
             </label>
+
+            {previews.length > 0 && (
+              <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-5">
+                {previews.map((src, idx) => (
+                  <div key={src} className="group relative overflow-hidden rounded-lg border border-stone-200">
+                    <img src={src} alt={files[idx]?.name} className="h-24 w-full object-cover" />
+                    <button
+                      type="button"
+                      onClick={() => removeFile(idx)}
+                      className="absolute right-1 top-1 rounded-full bg-charcoal/80 p-1 text-white hover:bg-red-700"
+                      aria-label="Remove image"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
 
-          {/* Step 3 & 4: GPS & Map Selection */}
+          {/* Step 3: GPS & Map Selection */}
           <div className="space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <label className="text-sm font-semibold text-charcoal">
@@ -221,7 +310,7 @@ export default function ReportIssuePage({ isTrafficPolice = false, WrapperCompon
               mode="picker"
               selectedPosition={position}
               onSelectLocation={(lat, lng) => setPosition({ lat, lng })}
-              height="280px"
+              heightClass="h-64 sm:h-72"
             />
             <div className="grid gap-4 sm:grid-cols-3">
               <div>
@@ -254,7 +343,7 @@ export default function ReportIssuePage({ isTrafficPolice = false, WrapperCompon
             </div>
           </div>
 
-          {/* Step 5 & 6: Description & Severity */}
+          {/* Step 4: Description, Severity & Road Hazard Flags */}
           <div className="grid gap-4 sm:grid-cols-3">
             <div className="sm:col-span-2">
               <label className="mb-1.5 block text-sm font-semibold text-charcoal">
@@ -272,44 +361,42 @@ export default function ReportIssuePage({ isTrafficPolice = false, WrapperCompon
               {errors.description && <p className="mt-1 text-xs text-red-600">{errors.description.message}</p>}
             </div>
 
-            <div>
-              <label className="mb-1.5 block text-sm font-semibold text-charcoal">
-                5. Observed Severity
-              </label>
-              <select className="input-field" {...register('severity_observation')}>
-                <option value="low">Low — Minor wear</option>
-                <option value="moderate">Moderate — Needs attention</option>
-                <option value="high">High — Significant hazard</option>
-                <option value="critical">Critical — Immediate safety risk</option>
-              </select>
-
-              {isTrafficPolice && (
-                <label className="mt-4 flex items-center gap-2 text-xs font-medium text-charcoal">
-                  <input type="checkbox" className="h-4 w-4 rounded border-stone-300" {...register('is_accident_prone')} />
-                  Flag as Accident-Prone Spot
+            <div className="space-y-3">
+              <div>
+                <label className="mb-1.5 block text-sm font-semibold text-charcoal">
+                  5. Observed Severity
                 </label>
-              )}
+                <select className="input-field" {...register('severity_observation')}>
+                  <option value="low">Low — Minor wear</option>
+                  <option value="moderate">Moderate — Needs attention</option>
+                  <option value="high">High — Significant hazard</option>
+                  <option value="critical">Critical — Immediate safety risk</option>
+                </select>
+              </div>
+
+              <label className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50/70 p-2.5 text-xs font-medium text-amber-950">
+                <input type="checkbox" className="mt-0.5 h-4 w-4 rounded border-stone-300" {...register('is_accident_prone')} />
+                <span>Flag as dangerous road / accident-prone hazard</span>
+              </label>
             </div>
           </div>
 
-          {isTrafficPolice && (
-            <div>
-              <label className="mb-1 block text-sm font-semibold text-charcoal">
-                Traffic Police Exposure Observation
-              </label>
-              <input
-                type="text"
-                className="input-field"
-                placeholder="e.g., Peak hour two-wheeler bottleneck, heavy bus corridor..."
-                {...register('traffic_exposure_note')}
-              />
-            </div>
-          )}
+          <div>
+            <label className="mb-1 block text-xs font-semibold text-stone-600">
+              Commuter / Traffic Exposure Observation (Optional)
+            </label>
+            <input
+              type="text"
+              className="input-field"
+              placeholder="e.g., Heavy school bus traffic, blind curve, or peak-hour bottleneck..."
+              {...register('traffic_exposure_note')}
+            />
+          </div>
 
-          <div className="flex items-center justify-between border-t border-stone-200 pt-4">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-stone-200 pt-4">
             <p className="flex items-center gap-1.5 text-xs text-stone-500">
-              <AlertTriangle className="h-3.5 w-3.5 text-amber-600" />
-              Your personal identity is protected on public maps.
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600" />
+              Your personal identity is never shown on public maps.
             </p>
             <button type="submit" disabled={submitting} className="btn-primary px-6 py-2.5">
               <Send className="h-4 w-4" />
@@ -318,6 +405,6 @@ export default function ReportIssuePage({ isTrafficPolice = false, WrapperCompon
           </div>
         </form>
       </div>
-    </WrapperComponent>
+    </CitizenShell>
   );
 }

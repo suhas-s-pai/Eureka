@@ -69,20 +69,35 @@ export default function CitizenDashboard() {
     >
       <div className="space-y-6">
         {/* Action Banner */}
-        <div className="card flex flex-col items-start justify-between gap-4 bg-forest-900 p-6 text-white sm:flex-row sm:items-center">
-          <div>
-            <h2 className="text-lg font-semibold">Spot an infrastructure hazard in Mangalore?</h2>
-            <p className="mt-1 text-sm text-forest-200">
-              Submit geotagged photographic evidence to feed the automatic risk &amp; maintenance prioritisation engine.
-            </p>
+        <div className="relative overflow-hidden rounded-2xl border border-forest-800 bg-gradient-to-r from-forest-950 via-forest-900 to-forest-800 p-6 text-white shadow-sm">
+          <div className="flex flex-col items-start justify-between gap-4 sm:flex-row sm:items-center">
+            <div className="max-w-xl">
+              <span className="inline-block rounded-full bg-forest-800 px-2.5 py-0.5 text-[11px] font-semibold text-leaf-400">
+                Mangalore Civic Grid
+              </span>
+              <h2 className="mt-2 text-lg font-bold sm:text-xl">
+                Spot an infrastructure hazard in Kudla?
+              </h2>
+              <p className="mt-1 text-sm text-forest-200">
+                Submit geotagged photographic evidence to feed the automatic risk &amp; maintenance prioritisation engine.
+              </p>
+            </div>
+            <div className="flex flex-wrap gap-2.5">
+              <Link
+                to="/citizen/report"
+                className="inline-flex shrink-0 items-center gap-2 rounded-lg bg-leaf-500 px-4 py-2.5 text-sm font-semibold text-forest-950 shadow-xs transition-colors hover:bg-leaf-400"
+              >
+                <PlusCircle className="h-4 w-4" />
+                Report Issue
+              </Link>
+              <Link
+                to="/citizen/nearby"
+                className="inline-flex shrink-0 items-center gap-2 rounded-lg border border-forest-600 bg-forest-900/70 px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-forest-800"
+              >
+                Explore Nearby Map
+              </Link>
+            </div>
           </div>
-          <Link
-            to="/citizen/report"
-            className="inline-flex shrink-0 items-center gap-2 rounded-lg bg-leaf-500 px-4 py-2.5 text-sm font-semibold text-forest-950 transition-colors hover:bg-leaf-400"
-          >
-            <PlusCircle className="h-4 w-4" />
-            Report Infrastructure Issue
-          </Link>
         </div>
 
         {/* Metrics */}

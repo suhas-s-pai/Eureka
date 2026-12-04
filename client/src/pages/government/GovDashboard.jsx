@@ -75,17 +75,42 @@ export default function GovDashboard() {
           {kpis.map((k) => {
             const Icon = k.icon;
             return (
-              <div key={k.label} className="card p-4">
+              <div key={k.label} className="card border-t-2 border-t-forest-800 p-4 transition-shadow hover:shadow-md">
                 <div className="flex items-center justify-between">
-                  <span className="text-xs font-medium text-stone-500">{k.label}</span>
+                  <span className="text-xs font-semibold uppercase tracking-wide text-stone-500">{k.label}</span>
                   <div className={`rounded-lg p-2 ${k.tone}`}>
                     <Icon className="h-4 w-4" />
                   </div>
                 </div>
-                <p className="mt-2 text-2xl font-bold text-charcoal">{loading ? '—' : k.value}</p>
+                <p className="mt-2 font-mono text-2xl font-bold text-charcoal">{loading ? '—' : k.value}</p>
               </div>
             );
           })}
+        </div>
+
+        {/* Quick Decision Shortcuts */}
+        <div className="grid gap-4 sm:grid-cols-3">
+          <Link to="/gov/intelligence" className="card flex items-center justify-between p-4 transition-colors hover:border-forest-500">
+            <div>
+              <p className="text-sm font-semibold text-forest-950">Explainable Priority Queue</p>
+              <p className="text-xs text-stone-500">Inspect risk vs confidence rankings</p>
+            </div>
+            <span className="rounded-lg bg-forest-50 px-2.5 py-1 text-xs font-semibold text-forest-800">Open →</span>
+          </Link>
+          <Link to="/gov/work-orders" className="card flex items-center justify-between p-4 transition-colors hover:border-forest-500">
+            <div>
+              <p className="text-sm font-semibold text-forest-950">Work Orders &amp; Verification</p>
+              <p className="text-xs text-stone-500">{s.pending_work_orders ?? 0} pending • {s.ongoing_repairs ?? 0} active</p>
+            </div>
+            <span className="rounded-lg bg-forest-50 px-2.5 py-1 text-xs font-semibold text-forest-800">Manage →</span>
+          </Link>
+          <Link to="/gov/map" className="card flex items-center justify-between p-4 transition-colors hover:border-forest-500">
+            <div>
+              <p className="text-sm font-semibold text-forest-950">Mangalore Spatial Grid</p>
+              <p className="text-xs text-stone-500">Interactive ward &amp; hazard map</p>
+            </div>
+            <span className="rounded-lg bg-forest-50 px-2.5 py-1 text-xs font-semibold text-forest-800">View Map →</span>
+          </Link>
         </div>
 
         <div className="grid gap-6 lg:grid-cols-2">

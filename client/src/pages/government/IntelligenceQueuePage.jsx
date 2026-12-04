@@ -149,17 +149,38 @@ export default function IntelligenceQueuePage() {
                       </p>
                     </div>
 
-                    <div className="flex items-center gap-4">
-                      <div className="text-right">
-                        <span className="block text-[11px] uppercase text-stone-500">Risk Score</span>
-                        <span className="font-mono text-2xl font-bold text-forest-900">{item.risk_score}</span>
-                        <span className="text-xs text-stone-400">/100</span>
+                    <div className="flex items-center gap-5">
+                      <div className="w-28">
+                        <div className="flex items-baseline justify-between">
+                          <span className="text-[11px] uppercase text-stone-500">Risk</span>
+                          <span className="font-mono text-lg font-bold text-forest-900">{item.risk_score}</span>
+                        </div>
+                        <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-stone-200">
+                          <div
+                            className={`h-full rounded-full ${
+                              item.is_emergency || item.risk_score >= 85
+                                ? 'bg-red-600'
+                                : item.risk_score >= 65
+                                ? 'bg-amber-500'
+                                : 'bg-forest-700'
+                            }`}
+                            style={{ width: `${Math.min(100, Number(item.risk_score))}%` }}
+                          />
+                        </div>
                       </div>
-                      <div className="text-right">
-                        <span className="block text-[11px] uppercase text-stone-500">Confidence</span>
-                        <span className="font-mono text-xl font-semibold text-charcoal">
-                          {item.evidence_confidence}%
-                        </span>
+                      <div className="w-28">
+                        <div className="flex items-baseline justify-between">
+                          <span className="text-[11px] uppercase text-stone-500">Confidence</span>
+                          <span className="font-mono text-base font-semibold text-charcoal">
+                            {item.evidence_confidence}%
+                          </span>
+                        </div>
+                        <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-stone-200">
+                          <div
+                            className="h-full rounded-full bg-sky-600"
+                            style={{ width: `${Math.min(100, Number(item.evidence_confidence))}%` }}
+                          />
+                        </div>
                       </div>
                     </div>
                   </div>

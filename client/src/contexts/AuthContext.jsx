@@ -5,7 +5,6 @@ import api from '../services/api';
 const AuthContext = createContext(null);
 
 export const OFFICIAL_ROLES = [
-  'traffic_police',
   'government_admin',
   'department_officer',
   'field_inspector',
@@ -99,7 +98,6 @@ export function AuthProvider({ children }) {
   };
 
   const getDefaultRouteForRole = (role) => {
-    if (role === 'traffic_police') return '/traffic-police';
     if (OFFICIAL_ROLES.includes(role)) return '/gov';
     return '/citizen';
   };

@@ -6,7 +6,6 @@ import { useToast } from '../../contexts/ToastContext';
 
 const ALL_ROLES = [
   'citizen',
-  'traffic_police',
   'government_admin',
   'department_officer',
   'field_inspector',
