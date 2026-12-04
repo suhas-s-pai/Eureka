@@ -48,6 +48,9 @@ export default function CommunityVerificationPage() {
 
   useEffect(() => {
     loadData();
+    const onSync = () => loadData();
+    window.addEventListener('kudla:community-verification-updated', onSync);
+    return () => window.removeEventListener('kudla:community-verification-updated', onSync);
   }, []);
 
   const handleUpdateLocation = async () => {
@@ -79,6 +82,7 @@ export default function CommunityVerificationPage() {
       toast.success(data.message || 'Your decision has been recorded.');
       setConfirmVote(null);
       await loadData();
+      window.dispatchEvent(new CustomEvent('kudla:community-verification-updated'));
     } catch (err) {
       toast.error(err.response?.data?.message || err.message || 'Failed to record your vote.');
     } finally {

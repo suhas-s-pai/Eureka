@@ -1,6 +1,19 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
-import { Menu, X, LogOut, Bell, Building2, CheckCircle2, Trash2 } from 'lucide-react';
+import {
+  Menu,
+  X,
+  LogOut,
+  Bell,
+  Building2,
+  CheckCircle2,
+  XCircle,
+  Trash2,
+  MapPin,
+  Clock,
+  ThumbsUp,
+  ThumbsDown,
+} from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
 import { useToast } from '../contexts/ToastContext';
 import api from '../services/api';
@@ -12,6 +25,8 @@ export default function PortalLayout({ title, subtitle, navItems = [], badgeCoun
   const [deletingNotifId, setDeletingNotifId] = useState(null);
   const [clearingAll, setClearingAll] = useState(false);
   const [notifications, setNotifications] = useState([]);
+  const [verificationRequests, setVerificationRequests] = useState([]);
+  const [votingIssueId, setVotingIssueId] = useState(null);
   const notifRef = useRef(null);
   const { profile, signOut } = useAuth();
   const location = useLocation();
@@ -24,14 +39,26 @@ export default function PortalLayout({ title, subtitle, navItems = [], badgeCoun
       .get('/notifications')
       .then((res) => setNotifications(res.data.data.notifications || []))
       .catch(() => {});
+
+    if (profile.role === 'citizen') {
+      api
+        .get('/community-verification/requests')
+        .then((res) => setVerificationRequests(res.data.data.requests || []))
+        .catch(() => {});
+    }
   };
 
   useEffect(() => {
     if (!profile?.id) return undefined;
     fetchNotifs();
     const timer = setInterval(fetchNotifs, 30000);
-    return () => clearInterval(timer);
-  }, [profile?.id]);
+    const onSync = () => fetchNotifs();
+    window.addEventListener('kudla:community-verification-updated', onSync);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener('kudla:community-verification-updated', onSync);
+    };
+  }, [profile?.id, profile?.role]);
 
   useEffect(() => {
     const onDocClick = (e) => {
@@ -43,7 +70,47 @@ export default function PortalLayout({ title, subtitle, navItems = [], badgeCoun
     return () => document.removeEventListener('mousedown', onDocClick);
   }, []);
 
-  const unreadCount = notifications.filter((n) => !n.is_read).length;
+  const cvIssueIds = new Set(verificationRequests.map((r) => r.master_issue_id));
+  const otherNotifications = notifications.filter(
+    (n) =>
+      !(
+        cvIssueIds.has(n.related_issue_id) &&
+        (n.type === 'community_verification_request' || n.metadata?.kind === 'community_verification_request')
+      )
+  );
+  const pendingVerificationCount = verificationRequests.filter((r) => !r.my_vote).length;
+  const unreadOtherCount = otherNotifications.filter((n) => !n.is_read).length;
+  const unreadCount = pendingVerificationCount + unreadOtherCount;
+
+  const handleBellVote = async (e, reqItem, decision) => {
+    e.stopPropagation();
+    const masterIssueId = reqItem.master_issue_id;
+    setVotingIssueId(masterIssueId);
+    try {
+      const { data } = await api.post(`/community-verification/requests/${masterIssueId}/vote`, {
+        decision,
+      });
+      toast.success(data.message || 'Your decision has been recorded.');
+
+      // Mark any linked notification as read
+      const linkedNotif = notifications.find(
+        (n) =>
+          n.related_issue_id === masterIssueId &&
+          !n.is_read &&
+          (n.type === 'community_verification_request' || n.metadata?.kind === 'community_verification_request')
+      );
+      if (linkedNotif) {
+        api.patch(`/notifications/${linkedNotif.id}/read`).catch(() => {});
+      }
+
+      fetchNotifs();
+      window.dispatchEvent(new CustomEvent('kudla:community-verification-updated'));
+    } catch (err) {
+      toast.error(err.response?.data?.message || err.message || 'Failed to record your decision.');
+    } finally {
+      setVotingIssueId(null);
+    }
+  };
 
   const handleNotificationClick = async (n) => {
     if (!n.is_read) {
@@ -224,7 +291,7 @@ export default function PortalLayout({ title, subtitle, navItems = [], badgeCoun
               </button>
 
               {notifOpen && (
-                <div className="fixed right-3 top-16 z-50 w-[min(360px,calc(100vw-24px))] overflow-hidden rounded-xl border border-emerald-800 bg-[#071e13] shadow-2xl sm:absolute sm:right-0 sm:top-auto sm:mt-2 sm:w-96 sm:max-w-[calc(100vw-2rem)]">
+                <div className="fixed right-3 top-16 z-50 w-[min(380px,calc(100vw-24px))] overflow-hidden rounded-xl border border-emerald-800 bg-[#071e13] shadow-2xl sm:absolute sm:right-0 sm:top-auto sm:mt-2 sm:w-[420px] sm:max-w-[calc(100vw-2rem)]">
                   <div className="flex items-center justify-between gap-2 border-b border-emerald-900/70 px-4 py-2.5">
                     <div className="flex items-center gap-2">
                       <span className="text-xs font-bold text-white">Notifications</span>
@@ -266,11 +333,128 @@ export default function PortalLayout({ title, subtitle, navItems = [], badgeCoun
                     </div>
                   )}
 
-                  <div className="max-h-[70vh] divide-y divide-emerald-900/60 overflow-y-auto sm:max-h-80">
-                    {notifications.length === 0 ? (
+                  <div className="max-h-[75vh] divide-y divide-emerald-900/60 overflow-y-auto sm:max-h-[28rem]">
+                    {/* Community Verification Requests inside the Notification Bell */}
+                    {verificationRequests.length > 0 && (
+                      <div className="divide-y divide-emerald-900/60">
+                        <div className="bg-emerald-950/70 px-3.5 py-2 text-[10px] font-bold uppercase tracking-wider text-emerald-300 sm:px-4">
+                          Community Verification Requests ({verificationRequests.length})
+                        </div>
+                        {verificationRequests.map((reqItem) => {
+                          const issue = reqItem.master_issue;
+                          const photo = issue?.media?.[0]?.public_url;
+                          const approvals = issue?.community_approval_count ?? 0;
+                          const rejections = issue?.community_rejection_count ?? 0;
+                          const myVote = reqItem.my_vote?.decision;
+                          const hasVoted = Boolean(myVote);
+
+                          return (
+                            <div key={reqItem.id} className="space-y-2.5 bg-[#06180f] p-3.5 sm:p-4">
+                              <div className="flex items-start gap-3">
+                                {photo ? (
+                                  <img
+                                    src={photo}
+                                    alt={issue?.title || 'Issue evidence'}
+                                    className="h-14 w-16 shrink-0 rounded-lg border border-emerald-800/70 object-cover"
+                                  />
+                                ) : (
+                                  <div className="flex h-14 w-16 shrink-0 items-center justify-center rounded-lg border border-emerald-800/70 bg-emerald-950/60 text-[10px] text-emerald-300/70">
+                                    No Img
+                                  </div>
+                                )}
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="truncate font-mono text-[10px] font-bold text-emerald-400">
+                                      {issue?.issue_code} • {issue?.category?.name || 'Infrastructure'}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setNotifOpen(false);
+                                        navigate(`/citizen/community-verification?issue=${reqItem.master_issue_id}`);
+                                      }}
+                                      className="shrink-0 text-[10px] font-semibold text-emerald-300 hover:underline"
+                                    >
+                                      View
+                                    </button>
+                                  </div>
+                                  <p className="mt-0.5 truncate text-xs font-bold text-white">
+                                    {issue?.title}
+                                  </p>
+                                  <div className="mt-1 flex flex-wrap gap-x-2.5 gap-y-0.5 text-[10px] text-emerald-200/80">
+                                    <span className="inline-flex items-center gap-1">
+                                      <MapPin className="h-3 w-3 text-emerald-400" />
+                                      {issue?.locality || 'Mangalore'} (~{Math.round(reqItem.distance_meters)}m)
+                                    </span>
+                                    <span className="inline-flex items-center gap-1">
+                                      <Clock className="h-3 w-3 text-emerald-400" />
+                                      {new Date(issue?.created_at || reqItem.created_at).toLocaleString()}
+                                    </span>
+                                  </div>
+                                </div>
+                              </div>
+
+                              {issue?.description && (
+                                <p className="line-clamp-2 text-[11px] leading-snug text-emerald-100/85">
+                                  {issue.description}
+                                </p>
+                              )}
+
+                              <div className="flex items-center justify-between rounded-lg border border-emerald-900/60 bg-emerald-950/40 px-2.5 py-1.5 text-[11px]">
+                                <span className="font-mono font-semibold text-emerald-300">
+                                  Approvals: {approvals}/2 needed
+                                </span>
+                                <span className="font-mono font-semibold text-rose-300">
+                                  Rejections: {rejections}
+                                </span>
+                              </div>
+
+                              {hasVoted ? (
+                                <div
+                                  className={`flex items-center justify-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-semibold ${
+                                    myVote === 'APPROVE'
+                                      ? 'border-emerald-600/60 bg-emerald-950/70 text-emerald-300'
+                                      : 'border-rose-600/60 bg-rose-950/70 text-rose-200'
+                                  }`}
+                                >
+                                  {myVote === 'APPROVE' ? (
+                                    <CheckCircle2 className="h-3.5 w-3.5" />
+                                  ) : (
+                                    <XCircle className="h-3.5 w-3.5" />
+                                  )}
+                                  Decision recorded: {myVote}
+                                </div>
+                              ) : (
+                                <div className="grid grid-cols-2 gap-2">
+                                  <button
+                                    type="button"
+                                    disabled={votingIssueId === reqItem.master_issue_id}
+                                    onClick={(e) => handleBellVote(e, reqItem, 'APPROVE')}
+                                    className="inline-flex items-center justify-center gap-1 rounded-lg bg-emerald-500 px-2.5 py-1.5 text-[11px] font-bold text-forest-950 transition hover:bg-emerald-400 disabled:opacity-50"
+                                  >
+                                    <ThumbsUp className="h-3 w-3" /> APPROVE
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={votingIssueId === reqItem.master_issue_id}
+                                    onClick={(e) => handleBellVote(e, reqItem, 'REJECT')}
+                                    className="inline-flex items-center justify-center gap-1 rounded-lg border border-rose-700/80 bg-rose-950/60 px-2.5 py-1.5 text-[11px] font-bold text-rose-200 transition hover:bg-rose-900/80 disabled:opacity-50"
+                                  >
+                                    <ThumbsDown className="h-3 w-3" /> REJECT
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {/* Standard Notifications */}
+                    {otherNotifications.length === 0 && verificationRequests.length === 0 ? (
                       <p className="p-5 text-center text-xs text-emerald-200/70">No notifications yet.</p>
                     ) : (
-                      notifications.map((n) => (
+                      otherNotifications.map((n) => (
                         <div
                           key={n.id}
                           role="button"
