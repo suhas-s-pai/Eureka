@@ -34,8 +34,9 @@ router.post('/', authenticate, upload.array('images', 5), async (req, res, next)
     const files = req.files || [];
 
     // 1. Lookup and validate category by UUID, canonical slug, or display label
+    const db = req.dbClient || supabaseAdmin;
     const category = await resolveInfrastructureCategory({
-      db: supabaseAdmin,
+      db,
       accessToken: req.accessToken,
       rawCategoryId: parsed.category_id,
     });

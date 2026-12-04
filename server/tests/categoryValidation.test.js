@@ -75,3 +75,23 @@ test('Invalid or empty infrastructure categories are rejected', async () => {
     null
   );
 });
+
+test('Database errors are propagated instead of being masked as invalid category', async () => {
+  const failingDb = {
+    from() {
+      const chain = {
+        select: () => chain,
+        eq: () => chain,
+        async maybeSingle() {
+          return { data: null, error: { code: '42501', message: 'permission denied for table issue_categories' } };
+        },
+      };
+      return chain;
+    },
+  };
+
+  await assert.rejects(
+    () => resolveInfrastructureCategory({ db: failingDb, rawCategoryId: '33333333-3333-3333-3333-333333333301' }),
+    /Failed to verify infrastructure category \(42501/
+  );
+});

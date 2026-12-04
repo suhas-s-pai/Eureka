@@ -1,4 +1,5 @@
 import { createUserClient } from '../config/supabase.js';
+import { AppError } from '../utils/apiResponse.js';
 
 /**
  * Maps frontend display labels and canonical slugs to the database `issue_categories.slug`.
@@ -60,15 +61,24 @@ export async function resolveInfrastructureCategory({ db, accessToken, rawCatego
 
   let { data, error } = await queryCategory(db);
   if (error && error.code === '42501' && accessToken) {
+    console.warn('[CategoryService] Primary DB client hit 42501; retrying with authenticated user client.');
     const userClient = createUserClient(accessToken);
     const retry = await queryCategory(userClient);
     data = retry.data;
     error = retry.error;
   }
 
-  if (error || !data) {
-    return null;
+  if (error) {
+    console.error('[CategoryService] issue_categories query failed:', {
+      code: error.code,
+      message: error.message,
+      details: error.details,
+    });
+    throw new AppError(
+      `Failed to verify infrastructure category (${error.code || 'DB_ERROR'}: ${error.message}).`,
+      500
+    );
   }
 
-  return data;
+  return data || null;
 }
