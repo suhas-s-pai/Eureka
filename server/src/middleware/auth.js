@@ -1,4 +1,4 @@
-import { supabaseAdmin } from '../config/supabase.js';
+import { supabaseAdmin, createUserClient } from '../config/supabase.js';
 import { env } from '../config/env.js';
 import { sendError } from '../utils/apiResponse.js';
 
@@ -62,11 +62,26 @@ export async function authenticate(req, res, next) {
       return sendError(res, 'Invalid or expired authentication token.', 401);
     }
 
-    let { data: profile, error: profileError } = await supabaseAdmin
+    // Use supabaseAdmin (service_role) first; if 42501 occurs (e.g., service_role lacks grant
+    // or non-service key configured), fall back to user-scoped authenticated client (Bearer token).
+    let db = supabaseAdmin;
+    let { data: profile, error: profileError } = await db
       .from('profiles')
       .select('*')
       .eq('id', data.user.id)
       .maybeSingle();
+
+    if (profileError && profileError.code === '42501') {
+      console.warn('[Auth] supabaseAdmin hit 42501 on profiles; retrying with authenticated user session.');
+      db = createUserClient(token);
+      const retry = await db
+        .from('profiles')
+        .select('*')
+        .eq('id', data.user.id)
+        .maybeSingle();
+      profile = retry.data;
+      profileError = retry.error;
+    }
 
     if (profileError) {
       console.error('[Auth] Profile lookup by id failed:', {
@@ -84,7 +99,7 @@ export async function authenticate(req, res, next) {
 
     // Prevent duplicate profiles if user signed in via Google OAuth after email/password
     if (!profile && userEmail) {
-      const { data: byEmail, error: emailErr } = await supabaseAdmin
+      const { data: byEmail, error: emailErr } = await db
         .from('profiles')
         .select('*')
         .ilike('email', userEmail)
@@ -105,7 +120,7 @@ export async function authenticate(req, res, next) {
         return sendError(res, 'Could not initialize user profile: authenticated account has no email.', 400);
       }
 
-      const { data: created, error: createErr } = await supabaseAdmin
+      const { data: created, error: createErr } = await db
         .from('profiles')
         .insert({
           id: data.user.id,
@@ -125,7 +140,7 @@ export async function authenticate(req, res, next) {
       if (createErr) {
         // Handle concurrent request race or existing email conflict (23505) without overwriting roles
         if (createErr.code === '23505') {
-          const { data: existingById } = await supabaseAdmin
+          const { data: existingById } = await db
             .from('profiles')
             .select('*')
             .eq('id', data.user.id)
@@ -134,7 +149,7 @@ export async function authenticate(req, res, next) {
           const existing =
             existingById ||
             (
-              await supabaseAdmin
+              await db
                 .from('profiles')
                 .select('*')
                 .ilike('email', userEmail)
@@ -170,6 +185,7 @@ export async function authenticate(req, res, next) {
     req.user = data.user;
     req.profile = profile;
     req.accessToken = token;
+    req.dbClient = db;
     return next();
   } catch (err) {
     return next(err);

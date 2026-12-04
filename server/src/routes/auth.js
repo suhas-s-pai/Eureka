@@ -9,15 +9,16 @@ const router = express.Router();
 // Get authenticated user's profile, permissions, and repair team application status
 router.get('/me', authenticate, async (req, res, next) => {
   try {
+    const db = req.dbClient || supabaseAdmin;
     const [{ data: teamApp }, { data: approvedTeam }] = await Promise.all([
-      supabaseAdmin
+      db
         .from('repair_team_applications')
         .select('*')
         .eq('user_id', req.profile.id)
         .order('created_at', { ascending: false })
         .limit(1)
         .maybeSingle(),
-      supabaseAdmin
+      db
         .from('maintenance_teams')
         .select('*, department:departments(id, name, code)')
         .eq('leader_id', req.profile.id)

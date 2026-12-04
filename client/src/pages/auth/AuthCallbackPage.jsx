@@ -35,8 +35,9 @@ export default function AuthCallbackPage() {
     let subscription = null;
     let timeoutId = null;
 
-    const completeLogin = async () => {
+    const completeLogin = async (verifiedSession) => {
       if (handledRef.current || !isMounted) return;
+      if (!verifiedSession?.access_token || !verifiedSession?.user) return;
       handledRef.current = true;
       if (timeoutId) clearTimeout(timeoutId);
       if (subscription) subscription.unsubscribe();
@@ -69,8 +70,8 @@ export default function AuthCallbackPage() {
           return;
         }
 
-        if (session?.user) {
-          await completeLogin();
+        if (session?.access_token && session?.user) {
+          await completeLogin(session);
           return;
         }
 
@@ -78,9 +79,10 @@ export default function AuthCallbackPage() {
         const { data: authListener } = supabase.auth.onAuthStateChange(async (event, nextSession) => {
           if (
             (event === 'SIGNED_IN' || event === 'INITIAL_SESSION' || event === 'TOKEN_REFRESHED') &&
+            nextSession?.access_token &&
             nextSession?.user
           ) {
-            await completeLogin();
+            await completeLogin(nextSession);
           }
         });
         subscription = authListener.subscription;
