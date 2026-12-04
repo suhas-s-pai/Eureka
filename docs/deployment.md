@@ -4,7 +4,7 @@
 1. Create a new Supabase project.
 2. Open **SQL Editor** and execute `supabase/migrations/001_initial_schema.sql`.
 3. Execute `supabase/migrations/002_rls_and_storage.sql` to enable RLS, PostGIS RPC `find_nearby_master_issues`, and the `kudla360-evidence` storage bucket.
-4. Execute `supabase/migrations/003_kudlanirmaan_workflows.sql` and `supabase/migrations/004_google_auth_and_repair_teams.sql`.
+4. Execute `supabase/migrations/003_kudlanirmaan_workflows.sql`, `supabase/migrations/004_google_auth_and_repair_teams.sql`, `supabase/migrations/005_profiles_insert_rls.sql`, and `supabase/migrations/006_profiles_grants_and_rls.sql`.
 5. Execute `supabase/seed.sql` to load Mangalore departments, jurisdictions, 13 categories, initial scoring weights (`DEMO-WEIGHTS-v1.0`), and clearly-labelled `[DEMO]` records.
 6. In **Authentication → URL Configuration**, add your Render URL (e.g. `https://kudlanirmaan.onrender.com`) to **Site URL** and add `https://kudlanirmaan.onrender.com/auth/callback` and `http://localhost:5173/auth/callback` to **Redirect URLs**.
 7. In **Authentication → Providers → Google**, enable Google OAuth and configure your Google Cloud OAuth Client ID and Client Secret.
