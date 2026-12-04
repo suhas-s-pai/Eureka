@@ -1,10 +1,9 @@
 import { useEffect, useState } from 'react';
-import { BookmarkPlus, Trash2, Award, Trophy, Save, AlertTriangle } from 'lucide-react';
+import { BookmarkPlus, Trash2, Award, Trophy, Save } from 'lucide-react';
 import CitizenShell from './CitizenShell';
 import api from '../../services/api';
 import { useAuth } from '../../contexts/AuthContext';
 import { useToast } from '../../contexts/ToastContext';
-import ConfirmDialog from '../../components/ConfirmDialog';
 
 const MANGALORE_COORDS = {
   Hampankatta: { lat: 12.8698, lng: 74.843 },
@@ -182,12 +181,11 @@ export function RewardsPage() {
 }
 
 export function CitizenProfilePage() {
-  const { profile, refreshProfile, signOut } = useAuth();
+  const { profile, refreshProfile } = useAuth();
   const toast = useToast();
   const [fullName, setFullName] = useState(profile?.full_name || '');
   const [phone, setPhone] = useState(profile?.phone || '');
   const [locality, setLocality] = useState(profile?.locality || 'Mangalore');
-  const [confirmOpen, setConfirmOpen] = useState(false);
 
   const saveProfile = async (e) => {
     e.preventDefault();
@@ -200,36 +198,25 @@ export function CitizenProfilePage() {
     }
   };
 
-  const handleDeleteRequest = async () => {
-    try {
-      await api.post('/auth/request-deletion', { reason: 'Requested via Citizen Profile' });
-      setConfirmOpen(false);
-      toast.info('Account deletion request submitted.');
-      await signOut();
-    } catch (err) {
-      toast.error(err.message);
-    }
-  };
-
   return (
-    <CitizenShell title="Citizen Profile & Preferences" subtitle="Manage your account details and privacy">
-      <div className="mx-auto max-w-2xl space-y-6">
+    <CitizenShell title="Citizen Profile & Preferences" subtitle="Manage your account details">
+      <div className="mx-auto max-w-2xl">
         <form onSubmit={saveProfile} className="card space-y-4 p-6">
           <div>
-            <label className="mb-1 block text-xs font-medium text-stone-600">Email</label>
-            <input type="email" readOnly value={profile?.email || ''} className="input-field bg-stone-50" />
+            <label className="mb-1 block text-xs font-medium text-emerald-100">Email</label>
+            <input type="email" readOnly value={profile?.email || ''} className="input-field opacity-75" />
           </div>
           <div>
-            <label className="mb-1 block text-xs font-medium text-stone-600">Full Name</label>
+            <label className="mb-1 block text-xs font-medium text-emerald-100">Full Name</label>
             <input type="text" value={fullName} onChange={(e) => setFullName(e.target.value)} className="input-field" />
           </div>
           <div className="grid gap-4 sm:grid-cols-2">
             <div>
-              <label className="mb-1 block text-xs font-medium text-stone-600">Phone</label>
+              <label className="mb-1 block text-xs font-medium text-emerald-100">Phone</label>
               <input type="text" value={phone} onChange={(e) => setPhone(e.target.value)} className="input-field" />
             </div>
             <div>
-              <label className="mb-1 block text-xs font-medium text-stone-600">Primary Locality</label>
+              <label className="mb-1 block text-xs font-medium text-emerald-100">Primary Locality</label>
               <input type="text" value={locality} onChange={(e) => setLocality(e.target.value)} className="input-field" />
             </div>
           </div>
@@ -238,30 +225,7 @@ export function CitizenProfilePage() {
             Save Profile
           </button>
         </form>
-
-        <div className="card border-rose-200 p-6">
-          <h3 className="flex items-center gap-2 text-sm font-semibold text-rose-800">
-            <AlertTriangle className="h-4 w-4" />
-            Account Deletion
-          </h3>
-          <p className="mt-1 text-xs text-stone-600">
-            Request deactivation and deletion review of your citizen account.
-          </p>
-          <button type="button" onClick={() => setConfirmOpen(true)} className="btn-danger mt-4 text-xs">
-            Request Account Deletion
-          </button>
-        </div>
       </div>
-
-      <ConfirmDialog
-        open={confirmOpen}
-        title="Request Account Deletion?"
-        message="Your account will be flagged for deletion review and you will be signed out."
-        confirmLabel="Submit Request"
-        variant="danger"
-        onConfirm={handleDeleteRequest}
-        onCancel={() => setConfirmOpen(false)}
-      />
     </CitizenShell>
   );
 }
