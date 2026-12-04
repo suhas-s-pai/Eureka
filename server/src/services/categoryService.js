@@ -47,6 +47,12 @@ export function normalizeCategoryInput(rawValue) {
  */
 export async function resolveInfrastructureCategory({ db, accessToken, rawCategoryId }) {
   const normalized = normalizeCategoryInput(rawCategoryId);
+  console.info('[CategoryService] Resolving category:', {
+    rawCategoryId,
+    normalized,
+    hasDb: Boolean(db),
+  });
+
   if (!normalized || !db) return null;
 
   const queryCategory = async (client) => {
@@ -54,7 +60,6 @@ export async function resolveInfrastructureCategory({ db, accessToken, rawCatego
       .from('issue_categories')
       .select('*')
       .eq(normalized.field, normalized.value)
-      .eq('is_active', true)
       .maybeSingle();
     return { data, error };
   };
@@ -80,5 +85,13 @@ export async function resolveInfrastructureCategory({ db, accessToken, rawCatego
     );
   }
 
-  return data || null;
+  const isActive = data && data.is_active !== false;
+  console.info('[CategoryService] Lookup result:', {
+    found: Boolean(isActive),
+    categoryId: data?.id || null,
+    slug: data?.slug || null,
+    isActive: data?.is_active ?? null,
+  });
+
+  return isActive ? data : null;
 }

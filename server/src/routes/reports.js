@@ -30,11 +30,16 @@ const upload = multer({
 
 router.post('/', authenticate, upload.array('images', 5), async (req, res, next) => {
   try {
+    console.info('[Reports] POST /api/reports received category_id:', req.body?.category_id);
     const parsed = createReportSchema.parse(req.body);
+    console.info('[Reports] Request schema validation succeeded:', {
+      category_id: parsed.category_id,
+    });
     const files = req.files || [];
 
     // 1. Lookup and validate category by UUID, canonical slug, or display label
     const db = req.dbClient || supabaseAdmin;
+    console.info('[Reports] Calling resolveInfrastructureCategory...');
     const category = await resolveInfrastructureCategory({
       db,
       accessToken: req.accessToken,

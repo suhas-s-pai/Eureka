@@ -2,7 +2,24 @@ import { z } from 'zod';
 
 export const createReportSchema = z.object({
   title: z.string().min(3).max(200).optional().nullable(),
-  category_id: z.string().min(1, 'Valid category_id or slug is required'),
+  category_id: z
+    .string()
+    .trim()
+    .min(1, 'Valid category_id or slug is required')
+    .refine(
+      (val) =>
+        /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(val) ||
+        /^[a-z0-9-]+$/i.test(val) ||
+        [
+          'road and pothole repair',
+          'drainage and sewerage',
+          'streetlight and electrical maintenance',
+          'water pipeline maintenance',
+          'waste management',
+          'general infrastructure maintenance',
+        ].includes(val.toLowerCase()),
+      'Invalid infrastructure category format'
+    ),
   description: z.string().min(10, 'Description must be at least 10 characters').max(2000),
   severity_observation: z.enum(['low', 'moderate', 'high', 'critical']).optional().default('moderate'),
   traffic_exposure_note: z.string().max(500).optional().nullable(),
