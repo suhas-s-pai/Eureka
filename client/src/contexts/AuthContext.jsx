@@ -34,13 +34,13 @@ export function AuthProvider({ children }) {
       setPermissions(data.data.permissions || []);
       setTeamApplication(data.data.team_application || null);
       setApprovedTeam(data.data.approved_team || null);
-      return data.data;
-    } catch {
+      return { data: data.data, error: null };
+    } catch (err) {
       setProfile(null);
       setPermissions([]);
       setTeamApplication(null);
       setApprovedTeam(null);
-      return null;
+      return { data: null, error: err?.message || 'Failed to load user profile' };
     }
   }, []);
 
@@ -127,20 +127,22 @@ export function AuthProvider({ children }) {
     setApprovedTeam(null);
   };
 
-  const getDefaultRouteForRole = (role, app = teamApplication, team = approvedTeam, prof = profile) => {
-    if (GOV_ADMIN_ROLES.includes(role)) return '/gov';
+  const getDefaultRouteForRole = useCallback(
+    (role, app = teamApplication, team = approvedTeam, prof = profile) => {
+      if (GOV_ADMIN_ROLES.includes(role)) return '/gov';
 
-    // Check suspended team / suspended worker account
-    if (prof?.account_status === 'suspended' || team?.is_suspended || app?.status === 'SUSPENDED') {
+      if (prof?.account_status === 'suspended' || team?.is_suspended || app?.status === 'SUSPENDED') {
+        return '/citizen';
+      }
+
+      if (WORKER_ROLES.includes(role) || app?.status === 'APPROVED') {
+        return '/worker';
+      }
+
       return '/citizen';
-    }
-
-    if (WORKER_ROLES.includes(role) || app?.status === 'APPROVED') {
-      return '/worker';
-    }
-
-    return '/citizen';
-  };
+    },
+    [teamApplication, approvedTeam, profile]
+  );
 
   return (
     <AuthContext.Provider

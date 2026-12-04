@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { AlertCircle, ArrowLeft, Building2 } from 'lucide-react';
 import { supabase } from '../../services/supabase';
@@ -9,10 +9,14 @@ export default function AuthCallbackPage() {
   const navigate = useNavigate();
   const { refreshProfile, getDefaultRouteForRole } = useAuth();
   const [errorMsg, setErrorMsg] = useState(null);
+  const handledRef = useRef(false);
 
   useEffect(() => {
+    if (handledRef.current) return;
+
     const err = searchParams.get('error_description') || searchParams.get('error');
     if (err) {
+      handledRef.current = true;
       setErrorMsg(
         err.toLowerCase().includes('access_denied')
           ? 'Google sign-in was cancelled. You can try again or sign in with email and password.'
@@ -22,58 +26,86 @@ export default function AuthCallbackPage() {
     }
 
     if (!supabase) {
+      handledRef.current = true;
       setErrorMsg('Supabase is not configured in client/.env.');
       return;
     }
 
-    let cancelled = false;
-    (async () => {
-      const { data: { session }, error } = await supabase.auth.getSession();
-      if (error) {
-        if (!cancelled) setErrorMsg(error.message);
-        return;
-      }
-      if (session?.user) {
-        const me = await refreshProfile();
-        if (!cancelled && me?.profile) {
-          const target = getDefaultRouteForRole(
-            me.profile.role,
-            me.team_application,
-            me.approved_team,
-            me.profile
-          );
-          navigate(target, { replace: true });
-        } else if (!cancelled) {
-          setErrorMsg('Authenticated with Google, but failed to load user profile from server.');
-        }
+    let isMounted = true;
+    let subscription = null;
+    let timeoutId = null;
+
+    const completeLogin = async () => {
+      if (handledRef.current || !isMounted) return;
+      handledRef.current = true;
+      if (timeoutId) clearTimeout(timeoutId);
+      if (subscription) subscription.unsubscribe();
+
+      const { data: me, error: profileError } = await refreshProfile();
+      if (!isMounted) return;
+
+      if (me?.profile) {
+        const target = getDefaultRouteForRole(
+          me.profile.role,
+          me.team_application,
+          me.approved_team,
+          me.profile
+        );
+        navigate(target, { replace: true });
       } else {
-        // Wait briefly for Supabase OAuth hash/code exchange
-        setTimeout(async () => {
-          const { data: retry } = await supabase.auth.getSession();
-          if (retry?.session?.user && !cancelled) {
-            const me = await refreshProfile();
-            if (me?.profile) {
-              navigate(
-                getDefaultRouteForRole(
-                  me.profile.role,
-                  me.team_application,
-                  me.approved_team,
-                  me.profile
-                ),
-                { replace: true }
-              );
-              return;
-            }
+        setErrorMsg(
+          profileError ||
+            'Authenticated with Google, but failed to load your profile from the KudlaNirmaan server.'
+        );
+      }
+    };
+
+    (async () => {
+      try {
+        // 1. Check if Supabase detectSessionInUrl already completed the OAuth exchange
+        const { data: { session }, error } = await supabase.auth.getSession();
+        if (error) {
+          if (isMounted) setErrorMsg(error.message);
+          return;
+        }
+
+        if (session?.user) {
+          await completeLogin();
+          return;
+        }
+
+        // 2. Otherwise wait for Supabase's in-flight OAuth exchange via onAuthStateChange
+        const { data: authListener } = supabase.auth.onAuthStateChange(async (event, nextSession) => {
+          if (
+            (event === 'SIGNED_IN' || event === 'INITIAL_SESSION' || event === 'TOKEN_REFRESHED') &&
+            nextSession?.user
+          ) {
+            await completeLogin();
           }
-          if (!cancelled) {
-            setErrorMsg('Could not restore Google authentication session. Please try signing in again.');
+        });
+        subscription = authListener.subscription;
+
+        // 3. Safety timeout so users never get stuck on an infinite loading screen
+        timeoutId = setTimeout(() => {
+          if (!handledRef.current && isMounted) {
+            handledRef.current = true;
+            if (subscription) subscription.unsubscribe();
+            setErrorMsg(
+              'Google authentication timed out or the session could not be restored. Please try signing in again.'
+            );
           }
-        }, 1200);
+        }, 10000);
+      } catch (e) {
+        if (isMounted) {
+          setErrorMsg(e?.message || 'Unexpected error during Google sign-in.');
+        }
       }
     })();
 
     return () => {
-      cancelled = true;
+      isMounted = false;
+      if (timeoutId) clearTimeout(timeoutId);
+      if (subscription) subscription.unsubscribe();
     };
   }, [searchParams, navigate, refreshProfile, getDefaultRouteForRole]);
 
