@@ -92,8 +92,11 @@ export function AuthProvider({ children }) {
     if (!supabase) throw new Error('Supabase is not configured in client/.env');
     const { data, error } = await supabase.auth.signInWithPassword({ email, password });
     if (error) throw error;
-    await loadBackendProfile();
-    return data;
+    const { data: me, error: profileErr } = await loadBackendProfile();
+    if (profileErr || !me?.profile) {
+      throw new Error(profileErr || 'Failed to load verified user profile from server.');
+    }
+    return { auth: data, me };
   };
 
   const signInWithGoogle = async () => {
@@ -141,17 +144,23 @@ export function AuthProvider({ children }) {
 
   const getDefaultRouteForRole = useCallback(
     (role, app = teamApplication, team = approvedTeam, prof = profile) => {
-      if (GOV_ADMIN_ROLES.includes(role)) return '/gov';
+      const cleanRole = typeof role === 'string' ? role.trim() : '';
+      if (!cleanRole) return null;
+
+      if (GOV_ADMIN_ROLES.includes(cleanRole)) return '/gov';
 
       if (prof?.account_status === 'suspended' || team?.is_suspended || app?.status === 'SUSPENDED') {
         return '/citizen';
       }
 
-      if (WORKER_ROLES.includes(role) || app?.status === 'APPROVED') {
+      if (WORKER_ROLES.includes(cleanRole) || app?.status === 'APPROVED') {
         return '/worker';
       }
 
-      return '/citizen';
+      if (cleanRole === 'citizen') return '/citizen';
+
+      // Invalid/unknown role: do NOT silently fall back to Citizen Dashboard
+      return null;
     },
     [teamApplication, approvedTeam, profile]
   );

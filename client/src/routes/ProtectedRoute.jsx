@@ -36,7 +36,7 @@ export default function ProtectedRoute({ children, allowedRoles = null }) {
       : allowedRoles;
 
   if (effectiveAllowed && !effectiveAllowed.includes(profile.role)) {
-    return <Navigate to={getDefaultRouteForRole(profile.role)} replace />;
+    return <Navigate to={getDefaultRouteForRole(profile.role) || '/login'} replace />;
   }
 
   // Also prevent pending/rejected citizen from accessing /worker directly

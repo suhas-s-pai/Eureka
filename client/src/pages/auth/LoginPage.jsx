@@ -6,7 +6,7 @@ import { useAuth } from '../../contexts/AuthContext';
 import { useToast } from '../../contexts/ToastContext';
 
 export default function LoginPage() {
-  const { signIn, signInWithGoogle, isSupabaseConfigured } = useAuth();
+  const { signIn, signInWithGoogle, getDefaultRouteForRole, isSupabaseConfigured } = useAuth();
   const toast = useToast();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
@@ -23,9 +23,25 @@ export default function LoginPage() {
   const onSubmit = async (values) => {
     setSubmitting(true);
     try {
-      await signIn(values.email, values.password);
-      toast.success('Signed in successfully');
-      navigate('/redirect');
+      const { me } = await signIn(values.email, values.password);
+      const target = getDefaultRouteForRole(
+        me.profile.role,
+        me.team_application,
+        me.approved_team,
+        me.profile
+      );
+
+      if (!target) {
+        toast.error(`Access denied: invalid or missing account role ('${me.profile.role || 'none'}').`);
+        return;
+      }
+
+      if (portalHint === 'government' && me.profile.role === 'citizen') {
+        toast.info('Signed in as Citizen. Government access requires an administrator-provisioned role.');
+      } else {
+        toast.success('Signed in successfully');
+      }
+      navigate(target, { replace: true });
     } catch (err) {
       toast.error(err.message || 'Failed to sign in');
     } finally {

@@ -41,7 +41,9 @@ function RoleRedirect() {
   const { profile, loading, getDefaultRouteForRole } = useAuth();
   if (loading) return null;
   if (!profile) return <Navigate to="/login" replace />;
-  return <Navigate to={getDefaultRouteForRole(profile.role)} replace />;
+  const target = getDefaultRouteForRole(profile.role);
+  if (!target) return <Navigate to="/login" replace />;
+  return <Navigate to={target} replace />;
 }
 
 export default function App() {

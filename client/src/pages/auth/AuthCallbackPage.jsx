@@ -52,6 +52,12 @@ export default function AuthCallbackPage() {
           me.approved_team,
           me.profile
         );
+        if (!target) {
+          setErrorMsg(
+            `Access denied: your account role ('${me.profile.role || 'none'}') is missing or invalid. Contact an administrator.`
+          );
+          return;
+        }
         navigate(target, { replace: true });
       } else {
         setErrorMsg(
