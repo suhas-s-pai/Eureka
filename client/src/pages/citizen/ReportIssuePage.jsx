@@ -533,13 +533,16 @@ export default function ReportIssuePage() {
             )}
             <select
               className="input-field"
+              defaultValue=""
               {...register('category_id', { required: 'Please select an infrastructure issue type' })}
             >
-              <option value="">Select infrastructure issue type...</option>
+              <option value="" disabled hidden>
+                Select infrastructure issue type...
+              </option>
               {ISSUE_TYPE_OPTIONS.map((opt) => {
                 const matched = categories.find((c) => c.slug === opt.slug);
                 return (
-                  <option key={opt.slug} value={matched?.id || ''} disabled={!matched}>
+                  <option key={opt.slug} value={matched?.id || opt.slug}>
                     {opt.label}
                   </option>
                 );

@@ -31,11 +31,14 @@ router.post('/', authenticate, upload.array('images', 5), async (req, res, next)
     const parsed = createReportSchema.parse(req.body);
     const files = req.files || [];
 
-    // 1. Lookup category
+    // 1. Lookup category by UUID or slug
+    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+      parsed.category_id
+    );
     const { data: category, error: catErr } = await supabaseAdmin
       .from('issue_categories')
       .select('*')
-      .eq('id', parsed.category_id)
+      .eq(isUuid ? 'id' : 'slug', parsed.category_id)
       .single();
 
     if (catErr || !category) {
