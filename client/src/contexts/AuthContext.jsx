@@ -24,6 +24,7 @@ export function AuthProvider({ children }) {
   const [profile, setProfile] = useState(null);
   const [permissions, setPermissions] = useState([]);
   const [teamApplication, setTeamApplication] = useState(null);
+  const [engineerApplication, setEngineerApplication] = useState(null);
   const [approvedTeam, setApprovedTeam] = useState(null);
   const [loading, setLoading] = useState(true);
   const inFlightProfileRef = useRef(null);
@@ -39,12 +40,14 @@ export function AuthProvider({ children }) {
         setProfile(data.data.profile);
         setPermissions(data.data.permissions || []);
         setTeamApplication(data.data.team_application || null);
+        setEngineerApplication(data.data.engineer_application || null);
         setApprovedTeam(data.data.approved_team || null);
         return { data: data.data, error: null };
       } catch (err) {
         setProfile(null);
         setPermissions([]);
         setTeamApplication(null);
+        setEngineerApplication(null);
         setApprovedTeam(null);
         return { data: null, error: err?.message || 'Failed to load user profile' };
       } finally {
@@ -80,6 +83,7 @@ export function AuthProvider({ children }) {
         setProfile(null);
         setPermissions([]);
         setTeamApplication(null);
+        setEngineerApplication(null);
         setApprovedTeam(null);
       }
       setLoading(false);
@@ -139,11 +143,12 @@ export function AuthProvider({ children }) {
     setProfile(null);
     setPermissions([]);
     setTeamApplication(null);
+    setEngineerApplication(null);
     setApprovedTeam(null);
   };
 
   const getDefaultRouteForRole = useCallback(
-    (role, app = teamApplication, team = approvedTeam, prof = profile) => {
+    (role, app = teamApplication, team = approvedTeam, prof = profile, engApp = engineerApplication) => {
       const cleanRole = typeof role === 'string' ? role.trim() : '';
       if (!cleanRole) return null;
 
@@ -153,7 +158,11 @@ export function AuthProvider({ children }) {
         return '/citizen';
       }
 
-      if (WORKER_ROLES.includes(cleanRole) || app?.status === 'APPROVED') {
+      if (['engineer', 'field_inspector'].includes(cleanRole) || engApp?.status === 'APPROVED') {
+        return '/engineer';
+      }
+
+      if (['contractor', 'maintenance_supervisor'].includes(cleanRole) || app?.status === 'APPROVED') {
         return '/worker';
       }
 
@@ -162,7 +171,7 @@ export function AuthProvider({ children }) {
       // Invalid/unknown role: do NOT silently fall back to Citizen Dashboard
       return null;
     },
-    [teamApplication, approvedTeam, profile]
+    [teamApplication, engineerApplication, approvedTeam, profile]
   );
 
   return (
@@ -172,6 +181,7 @@ export function AuthProvider({ children }) {
         profile,
         permissions,
         teamApplication,
+        engineerApplication,
         approvedTeam,
         loading,
         isSupabaseConfigured,

@@ -21,13 +21,13 @@ import { useAuth } from '../../contexts/AuthContext';
 import { useToast } from '../../contexts/ToastContext';
 import { PriorityBadge, StatusBadge } from '../../components/StatusBadge';
 
-export default function WorkerPortal() {
+export default function WorkerPortal({ defaultSection = 'dashboard' }) {
   const { profile, approvedTeam } = useAuth();
   const toast = useToast();
   const [workOrders, setWorkOrders] = useState([]);
   const [verificationReqs, setVerificationReqs] = useState([]);
   const [activeTab, setActiveTab] = useState('assigned');
-  const [section, setSection] = useState('dashboard'); // 'dashboard' | 'verifications' | 'team'
+  const [section, setSection] = useState(defaultSection); // 'dashboard' | 'verifications' | 'team'
   const [loading, setLoading] = useState(true);
 
   // Modals

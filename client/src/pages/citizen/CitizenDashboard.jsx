@@ -24,7 +24,7 @@ function getBadgeForPoints(points) {
 }
 
 export default function CitizenDashboard() {
-  const { profile, teamApplication, approvedTeam } = useAuth();
+  const { profile, teamApplication, engineerApplication, approvedTeam } = useAuth();
   const [reports, setReports] = useState([]);
   const [notifications, setNotifications] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -72,7 +72,31 @@ export default function CitizenDashboard() {
                 </p>
               )}
             </div>
-            <Link to="/citizen/register-team" className="btn-secondary py-1.5 text-xs">
+            <Link to="/citizen/role-request" className="btn-secondary py-1.5 text-xs">
+              View Application
+            </Link>
+          </div>
+        )}
+
+        {engineerApplication && (
+          <div
+            className={`card flex flex-wrap items-center justify-between gap-3 p-4 text-xs ${
+              engineerApplication.status === 'REJECTED' || engineerApplication.status === 'SUSPENDED'
+                ? 'border-red-500/70 bg-red-950/50 text-red-100'
+                : 'border-sky-500/70 bg-sky-950/40 text-sky-100'
+            }`}
+          >
+            <div>
+              <p className="font-bold">
+                Field Engineer Application ({engineerApplication.application_code}): {engineerApplication.status}
+              </p>
+              {(engineerApplication.rejection_reason || engineerApplication.government_feedback) && (
+                <p className="mt-0.5 opacity-90">
+                  Feedback: {engineerApplication.rejection_reason || engineerApplication.government_feedback}
+                </p>
+              )}
+            </div>
+            <Link to="/citizen/role-request" className="btn-secondary py-1.5 text-xs">
               View Application
             </Link>
           </div>

@@ -10,9 +10,16 @@ const router = express.Router();
 router.get('/me', authenticate, async (req, res, next) => {
   try {
     const db = req.dbClient || supabaseAdmin;
-    const [{ data: teamApp }, { data: approvedTeam }] = await Promise.all([
+    const [{ data: teamApp }, { data: engineerApp }, { data: approvedTeam }] = await Promise.all([
       db
         .from('repair_team_applications')
+        .select('*')
+        .eq('user_id', req.profile.id)
+        .order('created_at', { ascending: false })
+        .limit(1)
+        .maybeSingle(),
+      db
+        .from('field_engineer_applications')
         .select('*')
         .eq('user_id', req.profile.id)
         .order('created_at', { ascending: false })
@@ -29,6 +36,7 @@ router.get('/me', authenticate, async (req, res, next) => {
       profile: req.profile,
       permissions: ROLE_PERMISSIONS[req.profile.role] || [],
       team_application: teamApp || null,
+      engineer_application: engineerApp || null,
       approved_team: approvedTeam || null,
     });
   } catch (err) {

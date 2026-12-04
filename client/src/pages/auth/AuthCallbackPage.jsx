@@ -50,7 +50,8 @@ export default function AuthCallbackPage() {
           me.profile.role,
           me.team_application,
           me.approved_team,
-          me.profile
+          me.profile,
+          me.engineer_application
         );
         if (!target) {
           setErrorMsg(

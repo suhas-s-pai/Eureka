@@ -14,7 +14,7 @@ import ReportIssuePage from './pages/citizen/ReportIssuePage';
 import MyReportsPage from './pages/citizen/MyReportsPage';
 import NearbyIssuesPage from './pages/citizen/NearbyIssuesPage';
 import CitizenHelpPage from './pages/citizen/CitizenHelpPage';
-import RegisterRepairTeamPage from './pages/citizen/RegisterRepairTeamPage';
+import RoleRequestPage from './pages/citizen/RoleRequestPage';
 import {
   FollowedLocationsPage,
   RewardsPage,
@@ -29,7 +29,7 @@ import InspectionsPage from './pages/government/InspectionsPage';
 import ResourcesAndSchedulePage from './pages/government/ResourcesAndSchedulePage';
 import WorkOrdersPage from './pages/government/WorkOrdersPage';
 import FieldEngineersPage from './pages/government/FieldEngineersPage';
-import TeamApprovalsPage from './pages/government/TeamApprovalsPage';
+import RoleApprovalPage from './pages/government/RoleApprovalPage';
 import DepartmentsPage from './pages/government/DepartmentsPage';
 import AnalyticsPage from './pages/government/AnalyticsPage';
 import AdminUsersPage from './pages/government/AdminUsersPage';
@@ -86,12 +86,16 @@ export default function App() {
               }
             />
             <Route
-              path="/citizen/register-team"
+              path="/citizen/role-request"
               element={
                 <ProtectedRoute allowedRoles={['citizen']}>
-                  <RegisterRepairTeamPage />
+                  <RoleRequestPage />
                 </ProtectedRoute>
               }
+            />
+            <Route
+              path="/citizen/register-team"
+              element={<Navigate to="/citizen/role-request" replace />}
             />
             <Route
               path="/citizen/nearby"
@@ -176,12 +180,16 @@ export default function App() {
               }
             />
             <Route
-              path="/gov/team-approvals"
+              path="/gov/role-approval"
               element={
                 <ProtectedRoute allowedRoles={GOV_ADMIN_ROLES}>
-                  <TeamApprovalsPage />
+                  <RoleApprovalPage />
                 </ProtectedRoute>
               }
+            />
+            <Route
+              path="/gov/team-approvals"
+              element={<Navigate to="/gov/role-approval" replace />}
             />
             <Route
               path="/gov/map"
@@ -248,12 +256,20 @@ export default function App() {
               }
             />
 
-            {/* Interface 4: Worker / Maintenance Team & Field Engineer Portal */}
+            {/* Interface 4: Worker / Maintenance Team & Field Engineer Portals */}
             <Route
               path="/worker"
               element={
                 <ProtectedRoute allowedRoles={WORKER_ROLES}>
-                  <WorkerPortal />
+                  <WorkerPortal defaultSection="dashboard" />
+                </ProtectedRoute>
+              }
+            />
+            <Route
+              path="/engineer"
+              element={
+                <ProtectedRoute allowedRoles={['engineer', 'field_inspector']}>
+                  <WorkerPortal defaultSection="verifications" />
                 </ProtectedRoute>
               }
             />
