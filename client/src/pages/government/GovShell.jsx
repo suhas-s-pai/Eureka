@@ -1,10 +1,8 @@
 import {
   LayoutDashboard,
-  BrainCircuit,
-  ListChecks,
-  Map,
-  ClipboardCheck,
-  CalendarClock,
+  Inbox,
+  GitPullRequest,
+  UserCog,
   Wrench,
   Building2,
   BarChart3,
@@ -14,31 +12,34 @@ import {
 import PortalLayout from '../../layouts/PortalLayout';
 import { useAuth } from '../../contexts/AuthContext';
 
-export default function GovShell({ title, subtitle, children }) {
+export default function GovShell({ title, subtitle, incomingCount = 0, children }) {
   const { profile } = useAuth();
   const role = profile?.role;
 
   const navItems = [
-    { to: '/gov', label: 'Gov Dashboard', icon: LayoutDashboard },
-    { to: '/gov/intelligence', label: 'Intelligence Queue', icon: BrainCircuit },
-    { to: '/gov/issues', label: 'Issue Management', icon: ListChecks },
-    { to: '/gov/map', label: 'Infrastructure Map', icon: Map },
-    { to: '/gov/inspections', label: 'Inspections', icon: ClipboardCheck },
-    { to: '/gov/resources', label: 'Resources & Schedule', icon: CalendarClock },
+    { to: '/gov', label: 'Dashboard', icon: LayoutDashboard },
+    { to: '/gov/issues', label: 'Incoming Reports', icon: Inbox },
+    { to: '/gov/intelligence', label: 'Assign & Manage', icon: GitPullRequest },
+    { to: '/gov/engineers', label: 'Field Engineers', icon: UserCog },
     { to: '/gov/work-orders', label: 'Work Orders', icon: Wrench },
-    { to: '/gov/departments', label: 'Departments & Wards', icon: Building2 },
+    { to: '/gov/departments', label: 'Departments', icon: Building2 },
     { to: '/gov/analytics', label: 'Analytics', icon: BarChart3 },
   ];
 
   if (role === 'government_admin') {
-    navItems.push({ to: '/gov/users', label: 'User Management', icon: Users });
+    navItems.push({ to: '/gov/users', label: 'Users & Access', icon: Users });
   }
   if (role === 'government_admin' || role === 'auditor') {
-    navItems.push({ to: '/gov/audit', label: 'Audit Logs', icon: ScrollText });
+    navItems.push({ to: '/gov/audit', label: 'Settings & Audit', icon: ScrollText });
   }
 
   return (
-    <PortalLayout title={title} subtitle={subtitle} navItems={navItems}>
+    <PortalLayout
+      title={title}
+      subtitle={subtitle}
+      navItems={navItems}
+      badgeCounts={{ '/gov/issues': incomingCount }}
+    >
       {children}
     </PortalLayout>
   );

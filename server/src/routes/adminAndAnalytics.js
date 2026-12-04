@@ -40,7 +40,6 @@ router.post('/admin/users', authenticate, authorize(ROLES.GOVERNMENT_ADMIN), asy
 
     if (authErr) throw new AppError(authErr.message, 400);
 
-    // Explicitly set official role & department
     const { data: profile, error: profErr } = await supabaseAdmin
       .from('profiles')
       .update({
@@ -112,6 +111,140 @@ router.patch('/admin/users/:id', authenticate, authorize(ROLES.GOVERNMENT_ADMIN)
 });
 
 // ============================================================================
+// FIELD ENGINEERS & BLOCKING (Government Admin & Department Officers)
+// ============================================================================
+router.get(
+  '/admin/engineers',
+  authenticate,
+  authorize(ROLES.GOVERNMENT_ADMIN, ROLES.DEPARTMENT_OFFICER),
+  async (req, res, next) => {
+    try {
+      const { data: engineers, error } = await supabaseAdmin
+        .from('profiles')
+        .select('id, full_name, email, phone, role, locality, account_status, block_reason, blocked_at, department:departments(id, name, code)')
+        .in('role', [ROLES.FIELD_INSPECTOR, ROLES.ENGINEER])
+        .order('full_name', { ascending: true });
+
+      if (error) throw error;
+
+      const { data: reqs } = await supabaseAdmin
+        .from('field_verification_requests')
+        .select('engineer_id, status');
+
+      const countsByEng = {};
+      for (const r of reqs || []) {
+        if (!countsByEng[r.engineer_id]) countsByEng[r.engineer_id] = { total: 0, pending: 0 };
+        countsByEng[r.engineer_id].total += 1;
+        if (r.status === 'pending') countsByEng[r.engineer_id].pending += 1;
+      }
+
+      const enriched = (engineers || []).map((e) => ({
+        ...e,
+        assignments_total: countsByEng[e.id]?.total || 0,
+        assignments_pending: countsByEng[e.id]?.pending || 0,
+      }));
+
+      return sendSuccess(res, 'Field engineers retrieved', { engineers: enriched });
+    } catch (err) {
+      return next(err);
+    }
+  }
+);
+
+router.patch(
+  '/admin/engineers/:id/block',
+  authenticate,
+  authorize(ROLES.GOVERNMENT_ADMIN),
+  async (req, res, next) => {
+    try {
+      const { block, reason } = req.body;
+      const shouldBlock = Boolean(block);
+      if (shouldBlock && (!reason || String(reason).trim().length < 5)) {
+        throw new AppError('A reason (min 5 characters) is required when blocking a field engineer.', 400);
+      }
+
+      const { data: existing } = await supabaseAdmin
+        .from('profiles')
+        .select('id, full_name, account_status, block_reason')
+        .eq('id', req.params.id)
+        .single();
+
+      if (!existing) throw new AppError('Field engineer not found', 404);
+
+      const updates = shouldBlock
+        ? { account_status: 'suspended', block_reason: String(reason).trim(), blocked_at: new Date().toISOString() }
+        : { account_status: 'active', block_reason: null, blocked_at: null };
+
+      const { data: updated, error } = await supabaseAdmin
+        .from('profiles')
+        .update(updates)
+        .eq('id', req.params.id)
+        .select('*')
+        .single();
+
+      if (error) throw error;
+
+      await logAudit({
+        user: req.profile,
+        action: shouldBlock ? 'FIELD_ENGINEER_BLOCKED' : 'FIELD_ENGINEER_REACTIVATED',
+        entityType: 'profile',
+        entityId: req.params.id,
+        previousValue: { account_status: existing.account_status, block_reason: existing.block_reason },
+        newValue: updates,
+        reason: reason || 'Reactivated by administrator',
+      });
+
+      return sendSuccess(
+        res,
+        shouldBlock ? 'Field engineer blocked' : 'Field engineer reactivated',
+        { engineer: updated }
+      );
+    } catch (err) {
+      return next(err);
+    }
+  }
+);
+
+// ============================================================================
+// REWARD CONFIGURATIONS (Public read, Admin update)
+// ============================================================================
+router.get('/rewards/config', async (req, res, next) => {
+  try {
+    if (!supabaseAdmin) return sendSuccess(res, 'Reward config', { rules: [] });
+    const { data, error } = await supabaseAdmin
+      .from('reward_configurations')
+      .select('*')
+      .order('points', { ascending: false });
+    if (error) throw error;
+    return sendSuccess(res, 'Reward rules retrieved', { rules: data || [] });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+router.patch('/rewards/config/:id', authenticate, authorize(ROLES.GOVERNMENT_ADMIN), async (req, res, next) => {
+  try {
+    const { points, is_active } = req.body;
+    const updates = {};
+    if (points !== undefined) updates.points = Number(points);
+    if (is_active !== undefined) updates.is_active = Boolean(is_active);
+    updates.updated_at = new Date().toISOString();
+
+    const { data, error } = await supabaseAdmin
+      .from('reward_configurations')
+      .update(updates)
+      .eq('id', req.params.id)
+      .select('*')
+      .single();
+
+    if (error) throw error;
+    return sendSuccess(res, 'Reward rule updated', { rule: data });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+// ============================================================================
 // AUDIT LOGS (Read-only for Auditor & Government Admin)
 // ============================================================================
 router.get(
@@ -152,6 +285,20 @@ router.get('/analytics/overview', authenticate, authorize(...OFFICIAL_ROLES), as
     const issueList = issues || [];
     const woList = workOrders || [];
 
+    const resolvedIssues = issueList.filter((i) => i.status === 'resolved' && i.resolved_at && i.first_reported_at);
+    const avgResolutionDays = resolvedIssues.length
+      ? Number(
+          (
+            resolvedIssues.reduce(
+              (acc, i) =>
+                acc +
+                Math.max(0, (new Date(i.resolved_at).getTime() - new Date(i.first_reported_at).getTime()) / (1000 * 60 * 60 * 24)),
+              0
+            ) / resolvedIssues.length
+          ).toFixed(1)
+        )
+      : 0;
+
     const summary = {
       total_master_issues: issueList.length,
       total_reports: (reports || []).length,
@@ -163,9 +310,13 @@ router.get('/analytics/overview', authenticate, authorize(...OFFICIAL_ROLES), as
       ).length,
       pending_work_orders: woList.filter((w) => ['awaiting_approval', 'work_order_created', 'assigned'].includes(w.status)).length,
       ongoing_repairs: woList.filter((w) => w.status === 'in_progress').length,
+      awaiting_gov_approval: woList.filter((w) =>
+        ['awaiting_government_approval', 'awaiting_repair_verification', 'work_submitted'].includes(w.status)
+      ).length,
       completed_repairs: issueList.filter((i) => i.status === 'resolved').length,
       reopened_issues: issueList.filter((i) => i.status === 'reopened' || (i.reopened_count || 0) > 0).length,
       available_teams: (teams || []).filter((t) => t.status === 'available').length,
+      avg_resolution_days: avgResolutionDays,
       has_demo_records: issueList.some((i) => i.is_demo_data),
     };
 

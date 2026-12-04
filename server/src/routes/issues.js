@@ -37,7 +37,9 @@ router.get('/', requireSupabase, optionalAuth, async (req, res, next) => {
         *,
         category:issue_categories(id, name, slug, icon_name),
         department:departments(id, name, code),
-        jurisdiction:jurisdictions(id, name, code, authority_name)
+        jurisdiction:jurisdictions(id, name, code, authority_name),
+        media:report_media(id, public_url, media_type),
+        work_orders:work_orders(id, work_order_code, status, assignments:work_order_assignments(team:maintenance_teams(id, name)))
       `,
         { count: 'exact' }
       );

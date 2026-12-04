@@ -37,6 +37,7 @@ export default function ReportIssuePage() {
     formState: { errors },
   } = useForm({
     defaultValues: {
+      title: '',
       category_id: '',
       severity_observation: 'moderate',
       locality: 'Hampankatta',
@@ -104,6 +105,7 @@ export default function ReportIssuePage() {
     setSubmitting(true);
     try {
       const formData = new FormData();
+      if (values.title) formData.append('title', values.title);
       formData.append('category_id', values.category_id);
       formData.append('description', values.description);
       formData.append('severity_observation', values.severity_observation);
@@ -227,6 +229,20 @@ export default function ReportIssuePage() {
         )}
 
         <form onSubmit={handleSubmit(onSubmit)} className="card space-y-6 p-5 sm:p-7">
+          {/* Issue Title */}
+          <div>
+            <label className="mb-1.5 block text-sm font-semibold text-white">
+              Issue Title *
+            </label>
+            <input
+              type="text"
+              className="input-field"
+              placeholder="e.g., Deep pothole near Pumpwell Circle"
+              {...register('title', { required: 'Issue title is required' })}
+            />
+            {errors.title && <p className="mt-1 text-xs text-red-400">{errors.title.message}</p>}
+          </div>
+
           {/* Step 1: Visual Category Picker */}
           <div>
             <label className="mb-2 block text-sm font-semibold text-charcoal">

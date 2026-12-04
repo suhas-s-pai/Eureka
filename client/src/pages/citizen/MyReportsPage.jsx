@@ -120,25 +120,61 @@ export default function MyReportsPage() {
       </div>
 
       {selected && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-charcoal/50 p-4">
-          <div className="card max-h-[85vh] w-full max-w-lg overflow-y-auto p-6">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
+          <div className="card max-h-[88vh] w-full max-w-lg overflow-y-auto p-6">
             <div className="flex items-start justify-between">
               <div>
-                <span className="font-mono text-xs font-semibold text-forest-800">{selected.report_code}</span>
-                <h3 className="text-lg font-bold text-charcoal">{selected.category?.name}</h3>
+                <span className="font-mono text-xs font-semibold text-emerald-400">{selected.report_code}</span>
+                <h3 className="text-lg font-bold text-white">{selected.title || selected.category?.name}</h3>
               </div>
-              <button type="button" onClick={() => setSelected(null)} className="text-stone-400 hover:text-charcoal">
+              <button type="button" onClick={() => setSelected(null)} className="text-emerald-300 hover:text-white">
                 <X className="h-5 w-5" />
               </button>
             </div>
-            <div className="mt-4 space-y-3 text-sm text-stone-700">
+
+            {/* 9-Stage Track Status Timeline */}
+            {(() => {
+              const st = selected.master_issue?.status || selected.status;
+              const stages = [
+                { key: 'report_submitted', label: 'Report Submitted' },
+                { key: 'under_analysis', label: 'Under Government Review' },
+                { key: 'awaiting_verification', label: 'Verification Requested' },
+                { key: 'verified', label: 'Accepted' },
+                { key: 'assigned', label: 'Team Assigned' },
+                { key: 'in_progress', label: 'Work In Progress' },
+                { key: 'awaiting_repair_verification', label: 'Completion Submitted' },
+                { key: 'resolved', label: 'Government Approved & Resolved' },
+              ];
+              const idx = stages.findIndex((s) => s.key === st);
+              const activeIdx = idx === -1 ? (st === 'prioritised' ? 3 : st === 'work_order_created' ? 4 : 1) : idx;
+              return (
+                <div className="mt-4 rounded-lg border border-emerald-800/70 bg-[#071c12] p-3.5">
+                  <p className="mb-2 text-xs font-bold uppercase text-emerald-400">Live Status Timeline</p>
+                  <div className="space-y-1.5 text-xs">
+                    {stages.map((s, i) => (
+                      <div key={s.key} className="flex items-center gap-2">
+                        <span
+                          className={`h-2.5 w-2.5 rounded-full ${
+                            i <= activeIdx ? 'bg-emerald-400' : 'bg-emerald-900'
+                          }`}
+                        />
+                        <span className={i <= activeIdx ? 'font-semibold text-white' : 'text-emerald-200/45'}>
+                          {s.label}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              );
+            })()}
+
+            <div className="mt-4 space-y-3 text-sm text-emerald-100/85">
               <p><strong>Location:</strong> {selected.address || selected.locality || 'Mangalore'}</p>
               <p><strong>Description:</strong> {selected.description}</p>
               <p><strong>Linked Master Issue:</strong> {selected.master_issue?.issue_code || 'Pending'} (Risk: {selected.master_issue?.risk_score ?? '—'}/100)</p>
-              <p><strong>Recommended Action:</strong> {(selected.master_issue?.recommended_action || '—').replace(/_/g, ' ')}</p>
               {selected.media?.length > 0 && (
                 <div>
-                  <p className="mb-2 font-semibold">Uploaded Photographs:</p>
+                  <p className="mb-2 font-semibold text-white">Uploaded Photographs:</p>
                   <div className="grid grid-cols-2 gap-2">
                     {selected.media.map((m) => (
                       <img key={m.id} src={m.public_url} alt={m.file_name} className="h-32 w-full rounded-lg object-cover" />

@@ -1,5 +1,5 @@
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
-import { AuthProvider, OFFICIAL_ROLES, useAuth } from './contexts/AuthContext';
+import { AuthProvider, GOV_ADMIN_ROLES, WORKER_ROLES, useAuth } from './contexts/AuthContext';
 import { ToastProvider } from './contexts/ToastContext';
 import ProtectedRoute from './routes/ProtectedRoute';
 
@@ -12,6 +12,7 @@ import CitizenDashboard from './pages/citizen/CitizenDashboard';
 import ReportIssuePage from './pages/citizen/ReportIssuePage';
 import MyReportsPage from './pages/citizen/MyReportsPage';
 import NearbyIssuesPage from './pages/citizen/NearbyIssuesPage';
+import CitizenHelpPage from './pages/citizen/CitizenHelpPage';
 import {
   FollowedLocationsPage,
   RewardsPage,
@@ -25,12 +26,13 @@ import GovMapPage from './pages/government/GovMapPage';
 import InspectionsPage from './pages/government/InspectionsPage';
 import ResourcesAndSchedulePage from './pages/government/ResourcesAndSchedulePage';
 import WorkOrdersPage from './pages/government/WorkOrdersPage';
+import FieldEngineersPage from './pages/government/FieldEngineersPage';
 import DepartmentsPage from './pages/government/DepartmentsPage';
 import AnalyticsPage from './pages/government/AnalyticsPage';
 import AdminUsersPage from './pages/government/AdminUsersPage';
 import AuditLogsPage from './pages/government/AuditLogsPage';
 
-const GOV_ROLES = OFFICIAL_ROLES;
+import WorkerPortal from './pages/worker/WorkerPortal';
 
 function RoleRedirect() {
   const { profile, loading, getDefaultRouteForRole } = useAuth();
@@ -45,14 +47,14 @@ export default function App() {
       <AuthProvider>
         <BrowserRouter>
           <Routes>
-            {/* Public & Auth */}
+            {/* Interface 1: Public Portal & Auth */}
             <Route path="/" element={<LandingPage />} />
             <Route path="/login" element={<LoginPage />} />
             <Route path="/register" element={<RegisterPage />} />
             <Route path="/forgot-password" element={<ForgotPasswordPage />} />
             <Route path="/redirect" element={<RoleRedirect />} />
 
-            {/* Citizen Portal */}
+            {/* Interface 3: Citizen Portal */}
             <Route
               path="/citizen"
               element={
@@ -102,6 +104,22 @@ export default function App() {
               }
             />
             <Route
+              path="/citizen/leaderboard"
+              element={
+                <ProtectedRoute allowedRoles={['citizen']}>
+                  <RewardsPage />
+                </ProtectedRoute>
+              }
+            />
+            <Route
+              path="/citizen/help"
+              element={
+                <ProtectedRoute allowedRoles={['citizen']}>
+                  <CitizenHelpPage />
+                </ProtectedRoute>
+              }
+            />
+            <Route
               path="/citizen/profile"
               element={
                 <ProtectedRoute allowedRoles={['citizen']}>
@@ -110,11 +128,11 @@ export default function App() {
               }
             />
 
-            {/* Government Administration Portal */}
+            {/* Interface 2: Government Administrator Portal */}
             <Route
               path="/gov"
               element={
-                <ProtectedRoute allowedRoles={GOV_ROLES}>
+                <ProtectedRoute allowedRoles={GOV_ADMIN_ROLES}>
                   <GovDashboard />
                 </ProtectedRoute>
               }
@@ -122,7 +140,7 @@ export default function App() {
             <Route
               path="/gov/intelligence"
               element={
-                <ProtectedRoute allowedRoles={GOV_ROLES}>
+                <ProtectedRoute allowedRoles={GOV_ADMIN_ROLES}>
                   <IntelligenceQueuePage />
                 </ProtectedRoute>
               }
@@ -130,15 +148,23 @@ export default function App() {
             <Route
               path="/gov/issues"
               element={
-                <ProtectedRoute allowedRoles={GOV_ROLES}>
+                <ProtectedRoute allowedRoles={GOV_ADMIN_ROLES}>
                   <IssueManagementPage />
+                </ProtectedRoute>
+              }
+            />
+            <Route
+              path="/gov/engineers"
+              element={
+                <ProtectedRoute allowedRoles={GOV_ADMIN_ROLES}>
+                  <FieldEngineersPage />
                 </ProtectedRoute>
               }
             />
             <Route
               path="/gov/map"
               element={
-                <ProtectedRoute allowedRoles={GOV_ROLES}>
+                <ProtectedRoute allowedRoles={GOV_ADMIN_ROLES}>
                   <GovMapPage />
                 </ProtectedRoute>
               }
@@ -146,7 +172,7 @@ export default function App() {
             <Route
               path="/gov/inspections"
               element={
-                <ProtectedRoute allowedRoles={GOV_ROLES}>
+                <ProtectedRoute allowedRoles={GOV_ADMIN_ROLES}>
                   <InspectionsPage />
                 </ProtectedRoute>
               }
@@ -154,7 +180,7 @@ export default function App() {
             <Route
               path="/gov/resources"
               element={
-                <ProtectedRoute allowedRoles={GOV_ROLES}>
+                <ProtectedRoute allowedRoles={GOV_ADMIN_ROLES}>
                   <ResourcesAndSchedulePage />
                 </ProtectedRoute>
               }
@@ -162,7 +188,7 @@ export default function App() {
             <Route
               path="/gov/work-orders"
               element={
-                <ProtectedRoute allowedRoles={GOV_ROLES}>
+                <ProtectedRoute allowedRoles={GOV_ADMIN_ROLES}>
                   <WorkOrdersPage />
                 </ProtectedRoute>
               }
@@ -170,7 +196,7 @@ export default function App() {
             <Route
               path="/gov/departments"
               element={
-                <ProtectedRoute allowedRoles={GOV_ROLES}>
+                <ProtectedRoute allowedRoles={GOV_ADMIN_ROLES}>
                   <DepartmentsPage />
                 </ProtectedRoute>
               }
@@ -178,7 +204,7 @@ export default function App() {
             <Route
               path="/gov/analytics"
               element={
-                <ProtectedRoute allowedRoles={GOV_ROLES}>
+                <ProtectedRoute allowedRoles={GOV_ADMIN_ROLES}>
                   <AnalyticsPage />
                 </ProtectedRoute>
               }
@@ -196,6 +222,16 @@ export default function App() {
               element={
                 <ProtectedRoute allowedRoles={['government_admin', 'auditor']}>
                   <AuditLogsPage />
+                </ProtectedRoute>
+              }
+            />
+
+            {/* Interface 4: Worker / Maintenance Team & Field Engineer Portal */}
+            <Route
+              path="/worker"
+              element={
+                <ProtectedRoute allowedRoles={WORKER_ROLES}>
+                  <WorkerPortal />
                 </ProtectedRoute>
               }
             />

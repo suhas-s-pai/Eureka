@@ -1,6 +1,7 @@
 import { z } from 'zod';
 
 export const createReportSchema = z.object({
+  title: z.string().min(3).max(200).optional().nullable(),
   category_id: z.string().uuid('Valid category_id is required'),
   description: z.string().min(10, 'Description must be at least 10 characters').max(2000),
   severity_observation: z.enum(['low', 'moderate', 'high', 'critical']).optional().default('moderate'),

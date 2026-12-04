@@ -4,15 +4,20 @@ import api from '../services/api';
 
 const AuthContext = createContext(null);
 
-export const OFFICIAL_ROLES = [
-  'government_admin',
-  'department_officer',
+export const WORKER_ROLES = [
+  'contractor',
+  'maintenance_supervisor',
   'field_inspector',
   'engineer',
-  'maintenance_supervisor',
-  'contractor',
+];
+
+export const GOV_ADMIN_ROLES = [
+  'government_admin',
+  'department_officer',
   'auditor',
 ];
+
+export const OFFICIAL_ROLES = [...GOV_ADMIN_ROLES, ...WORKER_ROLES];
 
 export function AuthProvider({ children }) {
   const [user, setUser] = useState(null);
@@ -98,7 +103,8 @@ export function AuthProvider({ children }) {
   };
 
   const getDefaultRouteForRole = (role) => {
-    if (OFFICIAL_ROLES.includes(role)) return '/gov';
+    if (GOV_ADMIN_ROLES.includes(role)) return '/gov';
+    if (WORKER_ROLES.includes(role)) return '/worker';
     return '/citizen';
   };
 

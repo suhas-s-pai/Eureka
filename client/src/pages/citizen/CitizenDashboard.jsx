@@ -1,212 +1,233 @@
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
-  FileText,
-  Clock,
-  CheckCircle2,
-  AlertCircle,
+  Camera,
+  ListChecks,
+  ArrowRight,
+  Star,
   Award,
+  Gift,
   Bell,
-  PlusCircle,
-  Bookmark,
+  CheckCircle2,
 } from 'lucide-react';
 import CitizenShell from './CitizenShell';
 import api from '../../services/api';
 import { useAuth } from '../../contexts/AuthContext';
-import { PriorityBadge, StatusBadge, DemoBadge } from '../../components/StatusBadge';
+import { StatusBadge } from '../../components/StatusBadge';
+
+function getBadgeForPoints(points) {
+  if (points >= 500) return 'Kudla Champion';
+  if (points >= 250) return 'Gold Contributor';
+  if (points >= 100) return 'Silver Reporter';
+  if (points >= 40) return 'Bronze Citizen';
+  return 'New Contributor';
+}
 
 export default function CitizenDashboard() {
   const { profile } = useAuth();
   const [reports, setReports] = useState([]);
-  const [recentIssues, setRecentIssues] = useState([]);
   const [notifications, setNotifications] = useState([]);
-  const [locations, setLocations] = useState([]);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
     Promise.all([
       api.get('/reports/my').catch(() => ({ data: { data: { reports: [] } } })),
-      api.get('/issues?limit=5').catch(() => ({ data: { data: { issues: [] } } })),
       api.get('/notifications').catch(() => ({ data: { data: { notifications: [] } } })),
-      api.get('/followed-locations').catch(() => ({ data: { data: { locations: [] } } })),
     ])
-      .then(([rptRes, issRes, notifRes, locRes]) => {
+      .then(([rptRes, notifRes]) => {
         setReports(rptRes.data.data.reports || []);
-        setRecentIssues(issRes.data.data.issues || []);
         setNotifications(notifRes.data.data.notifications || []);
-        setLocations(locRes.data.data.locations || []);
       })
       .finally(() => setLoading(false));
   }, []);
 
-  const markRead = async (id) => {
-    try {
-      await api.patch(`/notifications/${id}/read`);
-      setNotifications((prev) => prev.map((n) => (n.id === id ? { ...n, is_read: true } : n)));
-    } catch {
-      // Ignore
-    }
-  };
-
-  const activeCount = reports.filter(
-    (r) => !['resolved', 'rejected_with_reason'].includes(r.master_issue?.status || r.status)
-  ).length;
-  const resolvedCount = reports.filter((r) => (r.master_issue?.status || r.status) === 'resolved').length;
-  const needsInfoCount = reports.filter((r) => r.verification_status === 'needs_info').length;
-
-  const stats = [
-    { label: 'Submitted Reports', value: reports.length, icon: FileText, color: 'text-forest-800 bg-forest-50' },
-    { label: 'Active Issues', value: activeCount, icon: Clock, color: 'text-amber-700 bg-amber-50' },
-    { label: 'Resolved Issues', value: resolvedCount, icon: CheckCircle2, color: 'text-leaf-600 bg-leaf-100' },
-    { label: 'Needs Info', value: needsInfoCount, icon: AlertCircle, color: 'text-rose-700 bg-rose-50' },
-    { label: 'Contribution Points', value: profile?.contribution_points || 0, icon: Award, color: 'text-indigo-700 bg-indigo-50' },
-  ];
+  const firstName = profile?.full_name?.split(' ')[0] || 'Citizen';
+  const points = profile?.contribution_points || 0;
+  const badge = getBadgeForPoints(points);
 
   return (
     <CitizenShell
-      title={`Welcome, ${profile?.full_name || 'Citizen'}`}
-      subtitle={`Locality: ${profile?.locality || 'Mangalore'} • Kudla360 Citizen Portal`}
+      title="Citizen Dashboard"
+      subtitle={`Mangalore Civic Portal • ${profile?.locality || 'Mangalore'}`}
     >
       <div className="space-y-6">
-        {/* Action Banner */}
-        <div className="relative overflow-hidden rounded-2xl border border-forest-800 bg-gradient-to-r from-forest-950 via-forest-900 to-forest-800 p-6 text-white shadow-sm">
-          <div className="flex flex-col items-start justify-between gap-4 sm:flex-row sm:items-center">
-            <div className="max-w-xl">
-              <span className="inline-block rounded-full bg-forest-800 px-2.5 py-0.5 text-[11px] font-semibold text-leaf-400">
-                Mangalore Civic Grid
-              </span>
-              <h2 className="mt-2 text-lg font-bold sm:text-xl">
-                Spot an infrastructure hazard in Kudla?
+        {/* Coastal Welcome Banner + 2 Action Cards matching Reference Image 1 */}
+        <div className="relative overflow-hidden rounded-2xl border border-emerald-800/70 p-6 shadow-xl">
+          <div
+            className="absolute inset-0 bg-cover bg-center opacity-35"
+            style={{ backgroundImage: "url('/hero-mangalore.jpg')" }}
+          />
+          <div className="absolute inset-0 bg-gradient-to-r from-[#071f13]/95 via-[#0a2c1b]/90 to-[#081f14]/85" />
+
+          <div className="relative space-y-5">
+            <div>
+              <h2 className="text-2xl font-bold text-white sm:text-3xl">
+                Hello, {firstName}!
               </h2>
-              <p className="mt-1 text-sm text-forest-200">
-                Submit geotagged photographic evidence to feed the automatic risk &amp; maintenance prioritisation engine.
+              <p className="mt-1 text-sm text-emerald-100/85">
+                Track your reports, see updates and earn rewards.
               </p>
             </div>
-            <div className="flex flex-wrap gap-2.5">
+
+            <div className="grid gap-4 sm:grid-cols-2">
               <Link
                 to="/citizen/report"
-                className="inline-flex shrink-0 items-center gap-2 rounded-lg bg-leaf-500 px-4 py-2.5 text-sm font-semibold text-forest-950 shadow-xs transition-colors hover:bg-leaf-400"
+                className="flex items-center justify-between gap-4 rounded-xl bg-white p-4 text-charcoal shadow-md transition-transform hover:-translate-y-0.5"
               >
-                <PlusCircle className="h-4 w-4" />
-                Report Issue
+                <div className="flex items-center gap-3.5">
+                  <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl bg-emerald-100 text-emerald-700">
+                    <Camera className="h-6 w-6" />
+                  </div>
+                  <div>
+                    <p className="text-base font-bold text-forest-950">Report a New Issue</p>
+                    <p className="text-xs text-stone-600">Upload photo, location and details</p>
+                  </div>
+                </div>
+                <ArrowRight className="h-5 w-5 shrink-0 text-emerald-700" />
               </Link>
+
               <Link
-                to="/citizen/nearby"
-                className="inline-flex shrink-0 items-center gap-2 rounded-lg border border-forest-600 bg-forest-900/70 px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-forest-800"
+                to="/citizen/my-reports"
+                className="flex items-center justify-between gap-4 rounded-xl bg-white p-4 text-charcoal shadow-md transition-transform hover:-translate-y-0.5"
               >
-                Explore Nearby Map
+                <div className="flex items-center gap-3.5">
+                  <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl bg-violet-100 text-violet-700">
+                    <ListChecks className="h-6 w-6" />
+                  </div>
+                  <div>
+                    <p className="text-base font-bold text-forest-950">Track My Reports</p>
+                    <p className="text-xs text-stone-600">Check the current status of your submitted issues</p>
+                  </div>
+                </div>
+                <ArrowRight className="h-5 w-5 shrink-0 text-violet-700" />
               </Link>
             </div>
           </div>
         </div>
 
-        {/* Metrics */}
-        <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-5">
-          {stats.map((s) => {
-            const Icon = s.icon;
-            return (
-              <div key={s.label} className="card p-4">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-medium text-stone-500">{s.label}</span>
-                  <div className={`rounded-lg p-2 ${s.color}`}>
-                    <Icon className="h-4 w-4" />
-                  </div>
-                </div>
-                <p className="mt-2 text-2xl font-bold text-charcoal">{loading ? '—' : s.value}</p>
-              </div>
-            );
-          })}
-        </div>
-
-        <div className="grid gap-6 lg:grid-cols-3">
-          {/* Recent Infrastructure Issues */}
-          <div className="card p-5 lg:col-span-2">
+        {/* Bottom 2-Column Grid: My Reports + My Rewards */}
+        <div className="grid gap-6 lg:grid-cols-12">
+          <div className="card p-5 lg:col-span-7">
             <div className="mb-4 flex items-center justify-between">
-              <h3 className="text-base font-semibold text-charcoal">Recent Mangalore Infrastructure Issues</h3>
-              <Link to="/citizen/nearby" className="text-xs font-medium text-forest-800 hover:underline">
-                View Map &amp; Validate →
+              <h3 className="text-base font-bold text-white">My Reports</h3>
+              <Link to="/citizen/my-reports" className="text-xs font-semibold text-emerald-400 hover:underline">
+                View All →
               </Link>
             </div>
+
             {loading ? (
               <div className="space-y-3">
-                {[1, 2, 3].map((i) => (
-                  <div key={i} className="h-16 animate-pulse rounded-lg bg-stone-100" />
+                {[1, 2, 3].map((n) => (
+                  <div key={n} className="h-16 animate-pulse rounded-lg bg-emerald-950/60" />
                 ))}
               </div>
-            ) : recentIssues.length === 0 ? (
-              <p className="py-8 text-center text-sm text-stone-500">No infrastructure issues recorded yet.</p>
+            ) : reports.length === 0 ? (
+              <div className="rounded-xl border border-emerald-800/50 bg-[#071c12] p-6 text-center text-sm text-emerald-200/75">
+                You have not submitted any reports yet. Click <strong>Report a New Issue</strong> to get started.
+              </div>
             ) : (
-              <div className="divide-y divide-stone-100">
-                {recentIssues.map((issue) => (
-                  <div key={issue.id} className="flex flex-col justify-between gap-2 py-3 sm:flex-row sm:items-center">
-                    <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-mono text-xs font-semibold text-forest-800">{issue.issue_code}</span>
-                        {issue.is_demo_data && <DemoBadge />}
-                        <PriorityBadge level={issue.priority_level} isEmergency={issue.is_emergency} />
+              <div className="space-y-3">
+                {reports.slice(0, 4).map((r) => {
+                  const thumb = r.media?.[0]?.public_url;
+                  const status = r.master_issue?.status || r.status;
+                  return (
+                    <Link
+                      key={r.id}
+                      to="/citizen/my-reports"
+                      className="flex items-center justify-between gap-3 rounded-xl border border-emerald-800/60 bg-[#071c12] p-3 transition-colors hover:border-emerald-500/70"
+                    >
+                      <div className="flex min-w-0 items-center gap-3">
+                        {thumb ? (
+                          <img src={thumb} alt={r.report_code} className="h-12 w-16 shrink-0 rounded-lg object-cover" />
+                        ) : (
+                          <div className="flex h-12 w-16 shrink-0 items-center justify-center rounded-lg bg-emerald-900/50 text-[10px] text-emerald-300">
+                            {r.report_code}
+                          </div>
+                        )}
+                        <div className="min-w-0">
+                          <p className="truncate text-sm font-semibold text-white">
+                            {r.title || r.category?.name}
+                          </p>
+                          <p className="text-xs text-emerald-200/70">
+                            Reported on {new Date(r.created_at).toLocaleDateString()} • {r.locality || 'Mangalore'}
+                          </p>
+                        </div>
                       </div>
-                      <p className="mt-1 truncate text-sm font-medium text-charcoal">{issue.title}</p>
-                      <p className="text-xs text-stone-500">
-                        {issue.locality || 'Mangalore'} • {issue.report_count} supporting report(s)
-                      </p>
-                    </div>
-                    <div className="shrink-0">
-                      <StatusBadge status={issue.status} />
-                    </div>
-                  </div>
-                ))}
+                      <StatusBadge status={status} />
+                    </Link>
+                  );
+                })}
               </div>
             )}
           </div>
 
-          {/* Notifications & Followed Locations */}
-          <div className="space-y-6">
+          <div className="space-y-6 lg:col-span-5">
             <div className="card p-5">
-              <div className="mb-3 flex items-center gap-2">
-                <Bell className="h-4 w-4 text-forest-800" />
-                <h3 className="text-base font-semibold text-charcoal">Recent Notifications</h3>
+              <h3 className="mb-4 text-base font-bold text-white">My Rewards</h3>
+              <div className="space-y-3">
+                <div className="flex items-center gap-3.5 rounded-xl border border-emerald-800/60 bg-[#071c12] p-3.5">
+                  <div className="flex h-10 w-10 items-center justify-center rounded-full bg-amber-400/15 text-amber-400">
+                    <Star className="h-5 w-5" />
+                  </div>
+                  <div>
+                    <p className="font-mono text-2xl font-bold text-white">{points}</p>
+                    <p className="text-xs text-emerald-200/75">Reward Points</p>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-3.5 rounded-xl border border-emerald-800/60 bg-[#071c12] p-3.5">
+                  <div className="flex h-10 w-10 items-center justify-center rounded-full bg-emerald-400/15 text-emerald-400">
+                    <Award className="h-5 w-5" />
+                  </div>
+                  <div>
+                    <p className="text-base font-bold text-white">{badge}</p>
+                    <p className="text-xs text-emerald-200/75">Current Badge</p>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-3.5 rounded-xl border border-emerald-800/60 bg-[#071c12] p-3.5">
+                  <div className="flex h-10 w-10 items-center justify-center rounded-full bg-rose-400/15 text-rose-400">
+                    <Gift className="h-5 w-5" />
+                  </div>
+                  <div>
+                    <p className="font-mono text-lg font-bold text-white">0</p>
+                    <p className="text-xs text-emerald-200/75">Rewards Redeemed</p>
+                  </div>
+                </div>
               </div>
+
+              <Link to="/citizen/rewards" className="btn-primary mt-4 w-full">
+                View Rewards →
+              </Link>
+            </div>
+
+            {/* Resolution & Activity Notifications */}
+            <div className="card p-5">
+              <h3 className="mb-3 flex items-center gap-2 text-sm font-bold text-white">
+                <Bell className="h-4 w-4 text-emerald-400" />
+                Recent Updates &amp; Resolutions
+              </h3>
               {notifications.length === 0 ? (
-                <p className="text-xs text-stone-500">No notifications yet.</p>
+                <p className="text-xs text-emerald-200/70">No notifications yet.</p>
               ) : (
                 <div className="space-y-2.5">
-                  {notifications.slice(0, 4).map((n) => (
-                    <div
-                      key={n.id}
-                      onClick={() => !n.is_read && markRead(n.id)}
-                      className={`cursor-pointer rounded-lg border p-3 text-xs ${
-                        n.is_read ? 'border-stone-200 bg-white text-stone-600' : 'border-forest-200 bg-forest-50 text-charcoal'
-                      }`}
-                    >
-                      <p className="font-semibold">{n.title}</p>
-                      <p className="mt-0.5">{n.message}</p>
+                  {notifications.slice(0, 3).map((n) => (
+                    <div key={n.id} className="rounded-lg border border-emerald-800/60 bg-[#071c12] p-3 text-xs">
+                      <p className="flex items-center gap-1.5 font-semibold text-emerald-300">
+                        <CheckCircle2 className="h-3.5 w-3.5" />
+                        {n.title}
+                      </p>
+                      <p className="mt-1 text-emerald-100/85">{n.message}</p>
+                      {n.metadata?.completion_photo_url && (
+                        <img
+                          src={n.metadata.completion_photo_url}
+                          alt="Approved completion"
+                          className="mt-2 h-24 w-full rounded object-cover"
+                        />
+                      )}
                     </div>
                   ))}
                 </div>
-              )}
-            </div>
-
-            <div className="card p-5">
-              <div className="mb-3 flex items-center justify-between">
-                <div className="flex items-center gap-2">
-                  <Bookmark className="h-4 w-4 text-forest-800" />
-                  <h3 className="text-base font-semibold text-charcoal">Followed Locations</h3>
-                </div>
-                <Link to="/citizen/locations" className="text-xs font-medium text-forest-800 hover:underline">
-                  Manage
-                </Link>
-              </div>
-              {locations.length === 0 ? (
-                <p className="text-xs text-stone-500">You are not following any localities yet.</p>
-              ) : (
-                <ul className="space-y-2 text-xs">
-                  {locations.map((loc) => (
-                    <li key={loc.id} className="flex items-center justify-between rounded bg-stone-50 px-3 py-2">
-                      <span className="font-medium text-charcoal">{loc.label}</span>
-                      <span className="text-stone-500">{loc.locality}</span>
-                    </li>
-                  ))}
-                </ul>
               )}
             </div>
           </div>

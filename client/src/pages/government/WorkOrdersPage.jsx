@@ -1,340 +1,246 @@
 import { useEffect, useState } from 'react';
-import { Wrench, Plus, UserCheck, CheckCircle2, RefreshCw } from 'lucide-react';
+import { CheckCircle2, XCircle, Eye, X } from 'lucide-react';
 import GovShell from './GovShell';
 import api from '../../services/api';
 import { useToast } from '../../contexts/ToastContext';
-import { useAuth } from '../../contexts/AuthContext';
 import { StatusBadge } from '../../components/StatusBadge';
 
 export default function WorkOrdersPage() {
   const toast = useToast();
-  const { profile } = useAuth();
   const [workOrders, setWorkOrders] = useState([]);
-  const [issues, setIssues] = useState([]);
-  const [teams, setTeams] = useState([]);
-  const [showCreate, setShowCreate] = useState(false);
-  const [createForm, setCreateForm] = useState({
-    master_issue_id: '',
-    title: '',
-    work_description: '',
-    estimated_cost: 35000,
-  });
-  const [activeAction, setActiveAction] = useState(null); // { type: 'assign'|'progress'|'verify', wo }
-  const [actionInput, setActionInput] = useState({});
-
-  const canCreate = ['government_admin', 'department_officer', 'maintenance_supervisor'].includes(profile?.role);
-  const canVerify = ['field_inspector', 'maintenance_supervisor', 'engineer', 'government_admin', 'department_officer'].includes(profile?.role);
+  const [reviewTarget, setReviewTarget] = useState(null);
+  const [decision, setDecision] = useState('approved_resolved');
+  const [observations, setObservations] = useState('');
 
   const loadAll = () => {
     api.get('/work-orders').then((res) => setWorkOrders(res.data.data.work_orders || []));
-    api.get('/issues?limit=50').then((res) => setIssues(res.data.data.issues || []));
-    api.get('/resources/teams').then((res) => setTeams(res.data.data.teams || []));
   };
 
   useEffect(loadAll, []);
 
-  const handleCreate = async (e) => {
+  const handleReviewSubmit = async (e) => {
     e.preventDefault();
     try {
-      await api.post('/work-orders', createForm);
-      toast.success('Work order created');
-      setShowCreate(false);
+      await api.post(`/work-orders/${reviewTarget.id}/verify`, {
+        verification_status: decision,
+        observations,
+      });
+      toast.success(
+        decision === 'approved_resolved'
+          ? 'Completion approved! Issue resolved, citizen notified & reward credited.'
+          : 'Completion rejected and returned to maintenance team.'
+      );
+      setReviewTarget(null);
+      setObservations('');
       loadAll();
     } catch (err) {
       toast.error(err.message);
     }
   };
 
-  const handleActionSubmit = async (e) => {
-    e.preventDefault();
-    const { type, wo } = activeAction;
-    try {
-      if (type === 'assign') {
-        await api.post(`/work-orders/${wo.id}/assign`, {
-          team_id: actionInput.team_id || null,
-          notes: actionInput.notes || '',
-        });
-        toast.success('Team assigned to work order');
-      } else if (type === 'progress') {
-        await api.post(`/work-orders/${wo.id}/progress`, {
-          progress_percent: Number(actionInput.progress_percent || 50),
-          status_note: actionInput.status_note || 'Progress updated',
-          actual_cost_incurred: Number(actionInput.actual_cost_incurred || 0),
-          mark_completed: Boolean(actionInput.mark_completed),
-        });
-        toast.success(
-          actionInput.mark_completed
-            ? 'Submitted for independent repair verification'
-            : 'Work progress recorded'
-        );
-      } else if (type === 'verify') {
-        await api.post(`/work-orders/${wo.id}/verify`, {
-          verification_status: actionInput.verification_status || 'approved_resolved',
-          observations: actionInput.observations || 'Verified on site',
-        });
-        toast.success('Independent repair verification saved');
-      }
-      setActiveAction(null);
-      setActionInput({});
-      loadAll();
-    } catch (err) {
-      toast.error(err.message);
-    }
-  };
+  const pendingApprovals = workOrders.filter((w) =>
+    ['awaiting_government_approval', 'awaiting_repair_verification', 'work_submitted'].includes(w.status)
+  );
 
   return (
     <GovShell
-      title="Work Orders & Repair Verification"
-      subtitle="Full maintenance workflow: Create → Assign → Progress → Independent Verification / Reopen"
+      title="Work Orders & Government Completion Approval"
+      subtitle="Review submitted before/after evidence, approve completed repairs, or reject & reopen"
     >
       <div className="space-y-6">
-        {canCreate && (
-          <div className="flex justify-end">
-            <button type="button" onClick={() => setShowCreate(!showCreate)} className="btn-primary">
-              <Plus className="h-4 w-4" />
-              Create Work Order
-            </button>
-          </div>
-        )}
-
-        {showCreate && (
-          <form onSubmit={handleCreate} className="card grid gap-4 p-5 sm:grid-cols-2">
-            <div>
-              <label className="mb-1 block text-xs font-medium text-stone-600">Master Issue *</label>
-              <select
-                required
-                className="input-field"
-                value={createForm.master_issue_id}
-                onChange={(e) => setCreateForm((f) => ({ ...f, master_issue_id: e.target.value }))}
-              >
-                <option value="">Select issue...</option>
-                {issues.map((i) => (
-                  <option key={i.id} value={i.id}>
-                    {i.issue_code} — {i.title.slice(0, 40)}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div>
-              <label className="mb-1 block text-xs font-medium text-stone-600">Estimated Cost (INR)</label>
-              <input
-                type="number"
-                required
-                className="input-field"
-                value={createForm.estimated_cost}
-                onChange={(e) => setCreateForm((f) => ({ ...f, estimated_cost: e.target.value }))}
-              />
-            </div>
-            <div className="sm:col-span-2">
-              <label className="mb-1 block text-xs font-medium text-stone-600">Work Order Title *</label>
-              <input
-                type="text"
-                required
-                className="input-field"
-                placeholder="e.g., Asphalt resurfacing & drainage shoulder repair"
-                value={createForm.title}
-                onChange={(e) => setCreateForm((f) => ({ ...f, title: e.target.value }))}
-              />
-            </div>
-            <div className="sm:col-span-2">
-              <label className="mb-1 block text-xs font-medium text-stone-600">Scope &amp; Work Description *</label>
-              <textarea
-                rows={2}
-                required
-                className="input-field"
-                value={createForm.work_description}
-                onChange={(e) => setCreateForm((f) => ({ ...f, work_description: e.target.value }))}
-              />
-            </div>
-            <div className="flex justify-end gap-2 sm:col-span-2">
-              <button type="button" onClick={() => setShowCreate(false)} className="btn-secondary">
-                Cancel
-              </button>
-              <button type="submit" className="btn-primary">
-                Save Work Order
-              </button>
-            </div>
-          </form>
-        )}
-
-        <div className="space-y-4">
-          {workOrders.map((wo) => (
-            <div key={wo.id} className="card p-5">
-              <div className="flex flex-wrap items-start justify-between gap-3">
-                <div>
-                  <div className="flex items-center gap-2">
-                    <span className="font-mono text-xs font-bold text-forest-800">{wo.work_order_code}</span>
-                    <span className="font-mono text-xs text-stone-500">
-                      Issue: {wo.master_issue?.issue_code}
+        {/* Pending Government Approvals */}
+        {pendingApprovals.length > 0 && (
+          <div className="card border-amber-500/60 p-5">
+            <h3 className="mb-3 text-sm font-bold text-amber-300">
+              Pending Government Completion Approvals ({pendingApprovals.length})
+            </h3>
+            <div className="space-y-3">
+              {pendingApprovals.map((wo) => (
+                <div
+                  key={wo.id}
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-emerald-800 bg-[#071c12] p-4"
+                >
+                  <div>
+                    <span className="font-mono text-xs font-bold text-emerald-400">
+                      {wo.work_order_code} • {wo.master_issue?.issue_code}
                     </span>
-                    <StatusBadge status={wo.status} />
+                    <p className="text-sm font-semibold text-white">{wo.title}</p>
+                    <p className="text-xs text-emerald-200/75">
+                      Team: {wo.assignments?.[0]?.team?.name || 'Assigned Team'} • Locality: {wo.master_issue?.locality}
+                    </p>
                   </div>
-                  <h3 className="mt-1 text-base font-bold text-charcoal">{wo.title}</h3>
-                  <p className="mt-0.5 text-xs text-stone-600">{wo.work_description}</p>
-                  <p className="mt-1.5 text-xs text-stone-500">
-                    Dept: {wo.department?.name || '—'} • Est: ₹{Number(wo.estimated_cost).toLocaleString()} • Actual: ₹
-                    {Number(wo.actual_cost || 0).toLocaleString()}
-                  </p>
-                </div>
-
-                <div className="flex flex-wrap gap-2">
-                  {canCreate && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setActiveAction({ type: 'assign', wo });
-                        setActionInput({ team_id: teams[0]?.id || '' });
-                      }}
-                      className="btn-secondary py-1.5 text-xs"
-                    >
-                      <UserCheck className="h-3.5 w-3.5" />
-                      Assign Team
-                    </button>
-                  )}
                   <button
                     type="button"
                     onClick={() => {
-                      setActiveAction({ type: 'progress', wo });
-                      setActionInput({ progress_percent: 60, mark_completed: false });
+                      setReviewTarget(wo);
+                      setDecision('approved_resolved');
                     }}
-                    className="btn-secondary py-1.5 text-xs"
+                    className="btn-primary text-xs"
                   >
-                    <Wrench className="h-3.5 w-3.5" />
-                    Update Progress
+                    <Eye className="h-3.5 w-3.5" />
+                    Review Completion Proof
                   </button>
-                  {canVerify && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setActiveAction({ type: 'verify', wo });
-                        setActionInput({ verification_status: 'approved_resolved' });
-                      }}
-                      className="btn-primary py-1.5 text-xs"
-                    >
-                      <CheckCircle2 className="h-3.5 w-3.5" />
-                      Verify Repair
-                    </button>
-                  )}
                 </div>
-              </div>
+              ))}
             </div>
-          ))}
+          </div>
+        )}
+
+        {/* All Work Orders Table */}
+        <div className="card overflow-hidden">
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="border-b border-emerald-800/60 bg-[#071c12] uppercase text-emerald-300/75">
+                <tr>
+                  <th className="px-4 py-3">Work Order ID</th>
+                  <th className="px-4 py-3">Issue ID</th>
+                  <th className="px-4 py-3">Work Description</th>
+                  <th className="px-4 py-3">Assigned Team</th>
+                  <th className="px-4 py-3">Due Date</th>
+                  <th className="px-4 py-3">Status</th>
+                  <th className="px-4 py-3 text-right">Action</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-emerald-900/50">
+                {workOrders.map((wo) => (
+                  <tr key={wo.id} className="hover:bg-emerald-900/20">
+                    <td className="px-4 py-3 font-mono font-bold text-emerald-400">{wo.work_order_code}</td>
+                    <td className="px-4 py-3 font-mono">{wo.master_issue?.issue_code}</td>
+                    <td className="max-w-xs px-4 py-3">
+                      <p className="truncate font-semibold text-white">{wo.title}</p>
+                      <p className="truncate text-emerald-200/70">{wo.master_issue?.locality}</p>
+                    </td>
+                    <td className="px-4 py-3">{wo.assignments?.[0]?.team?.name || '—'}</td>
+                    <td className="px-4 py-3 font-mono">{wo.target_completion_date || '—'}</td>
+                    <td className="px-4 py-3">
+                      <StatusBadge status={wo.status} />
+                    </td>
+                    <td className="px-4 py-3 text-right">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setReviewTarget(wo);
+                          setDecision('approved_resolved');
+                        }}
+                        className="rounded border border-emerald-700 px-2.5 py-1 text-xs font-medium text-emerald-100 hover:bg-emerald-900"
+                      >
+                        Review
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         </div>
       </div>
 
-      {activeAction && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-charcoal/50 p-4">
-          <form onSubmit={handleActionSubmit} className="card w-full max-w-md space-y-4 p-6">
-            <h3 className="text-base font-bold text-charcoal">
-              {activeAction.type === 'assign' && `Assign Team: ${activeAction.wo.work_order_code}`}
-              {activeAction.type === 'progress' && `Update Progress: ${activeAction.wo.work_order_code}`}
-              {activeAction.type === 'verify' && `Independent Repair Verification: ${activeAction.wo.work_order_code}`}
-            </h3>
+      {/* Government Completion Review Modal */}
+      {reviewTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
+          <form onSubmit={handleReviewSubmit} className="card max-h-[90vh] w-full max-w-2xl space-y-4 overflow-y-auto p-6">
+            <div className="flex items-start justify-between">
+              <div>
+                <span className="font-mono text-xs font-bold text-emerald-400">
+                  {reviewTarget.work_order_code} • {reviewTarget.master_issue?.issue_code}
+                </span>
+                <h3 className="text-lg font-bold text-white">Government Completion Verification</h3>
+              </div>
+              <button type="button" onClick={() => setReviewTarget(null)}>
+                <X className="h-5 w-5 text-emerald-300" />
+              </button>
+            </div>
 
-            {activeAction.type === 'assign' && (
-              <>
-                <div>
-                  <label className="mb-1 block text-xs font-medium text-stone-600">Select Maintenance Team</label>
-                  <select
-                    className="input-field"
-                    value={actionInput.team_id || ''}
-                    onChange={(e) => setActionInput((a) => ({ ...a, team_id: e.target.value }))}
-                  >
-                    {teams.map((t) => (
-                      <option key={t.id} value={t.id}>{t.name} ({t.status})</option>
-                    ))}
-                  </select>
-                </div>
-                <div>
-                  <label className="mb-1 block text-xs font-medium text-stone-600">Assignment Notes</label>
-                  <input
-                    type="text"
-                    className="input-field"
-                    value={actionInput.notes || ''}
-                    onChange={(e) => setActionInput((a) => ({ ...a, notes: e.target.value }))}
-                  />
-                </div>
-              </>
-            )}
+            {(() => {
+              const latestProgress = (reviewTarget.progress || []).sort(
+                (a, b) => new Date(b.created_at) - new Date(a.created_at)
+              )[0];
+              const citizenPhoto = reviewTarget.master_issue?.media?.find((m) => m.media_type === 'evidence')?.public_url;
+              const beforePhoto = latestProgress?.before_media_urls?.[0];
+              const afterPhoto = latestProgress?.after_media_urls?.[0];
 
-            {activeAction.type === 'progress' && (
-              <>
-                <div className="grid grid-cols-2 gap-3">
-                  <div>
-                    <label className="mb-1 block text-xs font-medium text-stone-600">Progress %</label>
-                    <input
-                      type="number"
-                      min={0}
-                      max={100}
-                      className="input-field"
-                      value={actionInput.progress_percent ?? 50}
-                      onChange={(e) => setActionInput((a) => ({ ...a, progress_percent: e.target.value }))}
-                    />
-                  </div>
-                  <div>
-                    <label className="mb-1 block text-xs font-medium text-stone-600">Cost Incurred (INR)</label>
-                    <input
-                      type="number"
-                      min={0}
-                      className="input-field"
-                      value={actionInput.actual_cost_incurred ?? 0}
-                      onChange={(e) => setActionInput((a) => ({ ...a, actual_cost_incurred: e.target.value }))}
-                    />
+              return (
+                <div className="space-y-3 rounded-lg border border-emerald-800/70 bg-[#071c12] p-4 text-xs">
+                  <p className="font-semibold text-white">{reviewTarget.title}</p>
+                  <p className="text-emerald-200/80">
+                    Worker Notes: {latestProgress?.status_note || 'No completion notes submitted yet.'}
+                  </p>
+                  <div className="grid gap-3 sm:grid-cols-3">
+                    <div>
+                      <p className="mb-1 text-[11px] text-emerald-300/75">Original Citizen Photo</p>
+                      {citizenPhoto ? (
+                        <img src={citizenPhoto} alt="Citizen" className="h-28 w-full rounded object-cover" />
+                      ) : (
+                        <div className="flex h-28 items-center justify-center rounded bg-emerald-950 text-emerald-500">None</div>
+                      )}
+                    </div>
+                    <div>
+                      <p className="mb-1 text-[11px] text-emerald-300/75">Before Repair Photo</p>
+                      {beforePhoto ? (
+                        <img src={beforePhoto} alt="Before" className="h-28 w-full rounded object-cover" />
+                      ) : (
+                        <div className="flex h-28 items-center justify-center rounded bg-emerald-950 text-emerald-500">None</div>
+                      )}
+                    </div>
+                    <div>
+                      <p className="mb-1 text-[11px] text-emerald-300/75">After Completion Photo</p>
+                      {afterPhoto ? (
+                        <img src={afterPhoto} alt="After" className="h-28 w-full rounded object-cover" />
+                      ) : (
+                        <div className="flex h-28 items-center justify-center rounded bg-emerald-950 text-emerald-500">None</div>
+                      )}
+                    </div>
                   </div>
                 </div>
-                <div>
-                  <label className="mb-1 block text-xs font-medium text-stone-600">Status Note *</label>
-                  <textarea
-                    rows={2}
-                    required
-                    className="input-field"
-                    value={actionInput.status_note || ''}
-                    onChange={(e) => setActionInput((a) => ({ ...a, status_note: e.target.value }))}
-                  />
-                </div>
-                <label className="flex items-center gap-2 text-xs font-medium text-charcoal">
-                  <input
-                    type="checkbox"
-                    checked={Boolean(actionInput.mark_completed)}
-                    onChange={(e) => setActionInput((a) => ({ ...a, mark_completed: e.target.checked }))}
-                  />
-                  Mark repair work completed (sends to independent verification)
-                </label>
-              </>
-            )}
+              );
+            })()}
 
-            {activeAction.type === 'verify' && (
-              <>
-                <div>
-                  <label className="mb-1 block text-xs font-medium text-stone-600">Verification Decision</label>
-                  <select
-                    className="input-field"
-                    value={actionInput.verification_status || 'approved_resolved'}
-                    onChange={(e) => setActionInput((a) => ({ ...a, verification_status: e.target.value }))}
-                  >
-                    <option value="approved_resolved">Approve &amp; Mark Issue Resolved</option>
-                    <option value="rejected_reopen">Reject Repair &amp; Reopen Issue</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="mb-1 block text-xs font-medium text-stone-600">Inspector Observations *</label>
-                  <textarea
-                    rows={3}
-                    required
-                    className="input-field"
-                    value={actionInput.observations || ''}
-                    onChange={(e) => setActionInput((a) => ({ ...a, observations: e.target.value }))}
-                  />
-                </div>
-              </>
-            )}
+            <div>
+              <label className="mb-1 block text-xs font-medium text-emerald-100">Decision *</label>
+              <select
+                className="input-field"
+                value={decision}
+                onChange={(e) => setDecision(e.target.value)}
+              >
+                <option value="approved_resolved">Approve Completion → Resolve Issue &amp; Award Citizen Points</option>
+                <option value="rejected_reopen">Reject Completion → Return to Team / Reopen</option>
+              </select>
+            </div>
+
+            <div>
+              <label className="mb-1 block text-xs font-medium text-emerald-100">
+                Verification Observations / Rejection Reason *
+              </label>
+              <textarea
+                rows={3}
+                required
+                minLength={5}
+                className="input-field"
+                placeholder="Enter inspection approval remarks or rejection reason..."
+                value={observations}
+                onChange={(e) => setObservations(e.target.value)}
+              />
+            </div>
 
             <div className="flex justify-end gap-2">
-              <button type="button" onClick={() => setActiveAction(null)} className="btn-secondary">
+              <button type="button" onClick={() => setReviewTarget(null)} className="btn-secondary">
                 Cancel
               </button>
-              <button type="submit" className="btn-primary">
-                Confirm
+              <button
+                type="submit"
+                className={decision === 'approved_resolved' ? 'btn-primary' : 'btn-danger'}
+              >
+                {decision === 'approved_resolved' ? (
+                  <>
+                    <CheckCircle2 className="h-4 w-4" />
+                    Approve &amp; Resolve
+                  </>
+                ) : (
+                  <>
+                    <XCircle className="h-4 w-4" />
+                    Reject &amp; Reopen
+                  </>
+                )}
               </button>
             </div>
           </form>

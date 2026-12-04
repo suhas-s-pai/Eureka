@@ -80,7 +80,7 @@ router.post('/', authenticate, upload.array('images', 5), async (req, res, next)
     } else {
       isNewMasterIssue = true;
       const titlePrefix = parsed.locality || matchedJurisdiction?.name || 'Mangalore';
-      const shortTitle = `${category.name} — ${titlePrefix}`;
+      const shortTitle = parsed.title?.trim() || `${category.name} — ${titlePrefix}`;
       const { data: createdIssue, error: issueErr } = await supabaseAdmin
         .from('master_issues')
         .insert({
@@ -112,6 +112,7 @@ router.post('/', authenticate, upload.array('images', 5), async (req, res, next)
       .insert({
         reporter_id: req.profile.id,
         reporter_role: req.profile.role,
+        title: parsed.title?.trim() || null,
         category_id: category.id,
         description: parsed.description,
         severity_observation: parsed.severity_observation,
@@ -202,22 +203,8 @@ router.post('/', authenticate, upload.array('images', 5), async (req, res, next)
     // 8. Run Infrastructure Intelligence Engine Risk Assessment
     const assessment = await assessMasterIssueRisk(masterIssueId);
 
-    // 9. Reward points ONLY for new non-duplicate citizen reports
-    let pointsAwarded = 0;
-    if (req.profile.role === ROLES.CITIZEN && isNewMasterIssue) {
-      pointsAwarded = files.length > 0 ? 15 : 10;
-      await supabaseAdmin.from('reward_transactions').insert({
-        user_id: req.profile.id,
-        points: pointsAwarded,
-        reason: `Submitted verified infrastructure report ${report.report_code}`,
-        related_report_id: report.id,
-        transaction_type: 'earned',
-      });
-      await supabaseAdmin
-        .from('profiles')
-        .update({ contribution_points: (req.profile.contribution_points || 0) + pointsAwarded })
-        .eq('id', req.profile.id);
-    }
+    // 9. Reward points are NOT awarded on submission — only after Government approval of completed work.
+    const pointsAwarded = 0;
 
     // 10. Create user notification & audit log
     await supabaseAdmin.from('notifications').insert({
