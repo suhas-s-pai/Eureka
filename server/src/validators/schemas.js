@@ -29,13 +29,20 @@ export const validationVoteSchema = z.object({
 
 export const inspectionSchema = z.object({
   master_issue_id: z.string().uuid(),
+  verification_request_id: z.string().uuid().optional().nullable(),
   inspection_type: z.enum(['field', 'engineering']).default('field'),
-  physical_observations: z.string().min(5).max(2000),
+  physical_observations: z.string().min(10, 'Inspection explanation must be at least 10 characters').max(2000),
   technical_notes: z.string().max(2000).optional().nullable(),
   recommended_method: z.string().max(500).optional().nullable(),
   estimated_repair_cost: z.coerce.number().min(0).optional().nullable(),
   estimated_duration_hours: z.coerce.number().int().min(1).optional().nullable(),
-  verification_result: z.enum(['verified', 'needs_more_evidence', 'rejected', 'emergency_escalated']),
+  inspection_outcome: z.enum(['issue_confirmed', 'issue_not_found']).optional(),
+  verification_result: z.enum(['verified', 'needs_more_evidence', 'rejected', 'emergency_escalated']).optional(),
+  actual_latitude: z.coerce.number().min(-90).max(90).optional().nullable(),
+  actual_longitude: z.coerce.number().min(-180).max(180).optional().nullable(),
+  gps_accuracy_meters: z.coerce.number().min(0).max(50000).optional().nullable(),
+  location_captured_at: z.string().optional().nullable(),
+  reverse_geocoded_address: z.string().max(400).optional().nullable(),
 });
 
 export const overridePrioritySchema = z.object({

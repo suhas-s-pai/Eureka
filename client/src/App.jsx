@@ -36,6 +36,7 @@ import AdminUsersPage from './pages/government/AdminUsersPage';
 import AuditLogsPage from './pages/government/AuditLogsPage';
 
 import WorkerPortal from './pages/worker/WorkerPortal';
+import FieldEngineerPortal from './pages/engineer/FieldEngineerPortal';
 
 function RoleRedirect() {
   const { profile, loading, getDefaultRouteForRole } = useAuth();
@@ -269,7 +270,7 @@ export default function App() {
               path="/engineer"
               element={
                 <ProtectedRoute allowedRoles={['engineer', 'field_inspector']}>
-                  <WorkerPortal defaultSection="verifications" />
+                  <FieldEngineerPortal />
                 </ProtectedRoute>
               }
             />
