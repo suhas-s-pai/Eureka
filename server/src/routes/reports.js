@@ -74,19 +74,22 @@ router.post('/', authenticate, upload.array('images', 5), async (req, res, next)
     });
 
     let masterIssueId;
-    let createdMasterIssue = null;
+    let targetMasterIssue = null;
     let isNewMasterIssue = false;
     const nowIso = new Date().toISOString();
 
     if (duplicateMatch) {
       masterIssueId = duplicateMatch.masterIssue.id;
-      await supabaseAdmin
+      const { data: updatedIssue } = await supabaseAdmin
         .from('master_issues')
         .update({
           report_count: (duplicateMatch.masterIssue.report_count || 1) + 1,
           last_reported_at: nowIso,
         })
-        .eq('id', masterIssueId);
+        .eq('id', masterIssueId)
+        .select('*')
+        .single();
+      targetMasterIssue = updatedIssue || duplicateMatch.masterIssue;
     } else {
       isNewMasterIssue = true;
       const titlePrefix = parsed.locality || matchedJurisdiction?.name || 'Mangalore';
@@ -119,7 +122,7 @@ router.post('/', authenticate, upload.array('images', 5), async (req, res, next)
 
       if (issueErr) throw issueErr;
       masterIssueId = createdIssue.id;
-      createdMasterIssue = createdIssue;
+      targetMasterIssue = createdIssue;
     }
 
     // 4. Insert individual report
@@ -144,8 +147,8 @@ router.post('/', authenticate, upload.array('images', 5), async (req, res, next)
         locality: parsed.locality || matchedJurisdiction?.locality_names?.[0] || 'Mangalore',
         ward: parsed.ward || matchedJurisdiction?.code || null,
         master_issue_id: masterIssueId,
-        status: isNewMasterIssue ? 'community_verification' : 'under_analysis',
-        community_verification_started_at: isNewMasterIssue ? nowIso : null,
+        status: 'community_verification',
+        community_verification_started_at: nowIso,
         is_duplicate_candidate: Boolean(duplicateMatch),
         duplicate_similarity_score: duplicateMatch ? duplicateMatch.similarityScore : null,
       })
@@ -227,11 +230,11 @@ router.post('/', authenticate, upload.array('images', 5), async (req, res, next)
     // 9. Reward points are NOT awarded on submission — only after Government approval of completed work.
     const pointsAwarded = 0;
 
-    // 10. Identify nearby citizens within 1 km & send verification requests (for new issues)
-    let nearbyVerification = { notifiedCount: 0 };
-    if (isNewMasterIssue && createdMasterIssue) {
+    // 10. Identify nearby citizens within 1 km & send verification requests
+    let nearbyVerification = { notifiedCount: 0, eligibleCount: 0 };
+    if (targetMasterIssue) {
       nearbyVerification = await findAndNotifyNearbyCitizens({
-        masterIssue: createdMasterIssue,
+        masterIssue: targetMasterIssue,
         report,
         categoryName: category.name,
         reporterId: req.profile.id,
@@ -288,8 +291,9 @@ router.post('/', authenticate, upload.array('images', 5), async (req, res, next)
         assessment,
         points_awarded: pointsAwarded,
         community_verification: {
-          status: isNewMasterIssue ? 'community_verification' : 'consolidated',
+          status: 'community_verification',
           nearby_notified_count: nearbyVerification.notifiedCount,
+          eligible_citizens_found: nearbyVerification.eligibleCount ?? nearbyVerification.notifiedCount,
         },
       },
       201

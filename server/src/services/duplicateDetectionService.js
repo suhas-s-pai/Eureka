@@ -34,12 +34,14 @@ export async function detectDuplicateMasterIssue({
 
   const radiusMeters = CATEGORY_RADIUS_METERS[categorySlug] || 100;
 
-  // Query active/non-rejected master issues in the same category
+  // Only consolidate into non-demo issues that are still in community_verification
+  // so new citizen reports NEVER bypass the mandatory 2-citizen verification gate.
   const { data: candidates, error } = await supabaseAdmin
     .from('master_issues')
     .select('id, issue_code, title, description, latitude, longitude, status, report_count, category_id')
     .eq('category_id', categoryId)
-    .not('status', 'in', '("resolved","rejected_with_reason")');
+    .eq('is_demo_data', false)
+    .eq('status', 'community_verification');
 
   if (error || !candidates?.length) return null;
 

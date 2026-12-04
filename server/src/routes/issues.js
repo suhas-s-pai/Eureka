@@ -142,7 +142,11 @@ router.get('/nearby', requireSupabase, async (req, res, next) => {
     });
 
     if (error) throw error;
-    return sendSuccess(res, 'Nearby issues retrieved', { issues: data || [] });
+    const filtered =
+      req.query.include_pending_community === 'true'
+        ? data || []
+        : (data || []).filter((i) => i.status !== 'community_verification');
+    return sendSuccess(res, 'Nearby issues retrieved', { issues: filtered });
   } catch (err) {
     return next(err);
   }

@@ -22,7 +22,7 @@ router.get('/queue', authenticate, authorize(...OFFICIAL_ROLES), async (req, res
         jurisdiction:jurisdictions(id, name, code, authority_name),
         latest_assessment:risk_assessments(*)
       `)
-      .not('status', 'in', '("resolved","rejected_with_reason")')
+      .not('status', 'in', '("community_verification","resolved","rejected_with_reason")')
       .order('is_emergency', { ascending: false })
       .order('risk_score', { ascending: false })
       .limit(100);
@@ -160,7 +160,7 @@ router.get('/schedule-plan', authenticate, authorize(...OFFICIAL_ROLES), async (
       supabaseAdmin
         .from('master_issues')
         .select('*')
-        .not('status', 'in', '("resolved","rejected_with_reason")')
+        .not('status', 'in', '("community_verification","resolved","rejected_with_reason")')
         .order('is_emergency', { ascending: false })
         .order('risk_score', { ascending: false }),
       supabaseAdmin.from('maintenance_teams').select('*'),

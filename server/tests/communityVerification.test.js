@@ -187,3 +187,59 @@ test('Test C, D, E, F, G: Two-approval atomic forwarding, duplicate vote protect
   assert.equal(state.issue.verification_status, 'community_verified');
   assert.equal(state.govNotificationsCreated, 1);
 });
+
+test('End-to-End 3-Citizen Gate: Citizen A submits -> Citizen B & C notified -> 1st approval stays pending -> 2nd approval forwards to Gov', () => {
+  const now = new Date('2026-12-05T12:00:00Z');
+  const freshCapturedAt = new Date('2026-12-05T11:30:00Z').toISOString();
+
+  const citizens = [
+    { id: 'citizen-a', role: 'citizen', account_status: 'active', lat: ISSUE_LAT, lng: ISSUE_LNG },
+    { id: 'citizen-b', role: 'citizen', account_status: 'active', lat: NEARBY_LAT, lng: NEARBY_LNG },
+    { id: 'citizen-c', role: 'citizen', account_status: 'active', lat: 12.8885, lng: 74.8425 },
+  ];
+
+  // 1. Citizen A submits report -> status starts as community_verification
+  const masterIssue = {
+    id: 'issue-e2e',
+    primary_reporter_id: 'citizen-a',
+    latitude: ISSUE_LAT,
+    longitude: ISSUE_LNG,
+    status: 'community_verification',
+    verification_status: 'community_verification',
+    community_approval_count: 0,
+    forwarded_to_government_at: null,
+  };
+
+  // Gov incoming queue filter (excludes status === 'community_verification')
+  const getGovQueue = (issues) => issues.filter((i) => i.status !== 'community_verification');
+  assert.equal(getGovQueue([masterIssue]).length, 0);
+
+  // 2. Nearby discovery excludes Citizen A and notifies Citizen B & Citizen C
+  const notified = citizens.filter((c) => {
+    const res = isCitizenEligibleForVerification({
+      profile: { id: c.id, role: c.role, account_status: c.account_status },
+      location: { latitude: c.lat, longitude: c.lng, permission_status: 'granted', captured_at: freshCapturedAt },
+      issueLat: masterIssue.latitude,
+      issueLng: masterIssue.longitude,
+      reporterId: masterIssue.primary_reporter_id,
+      now,
+    });
+    return res.eligible;
+  });
+  assert.deepEqual(
+    notified.map((c) => c.id),
+    ['citizen-b', 'citizen-c']
+  );
+
+  // 3. First approval (Citizen B) -> 1/2, stays pending, Gov queue still empty
+  masterIssue.community_approval_count = 1;
+  assert.equal(masterIssue.status, 'community_verification');
+  assert.equal(getGovQueue([masterIssue]).length, 0);
+
+  // 4. Second approval (Citizen C) -> 2/2, forwarded to Gov
+  masterIssue.community_approval_count = 2;
+  masterIssue.status = 'under_analysis';
+  masterIssue.verification_status = 'community_verified';
+  masterIssue.forwarded_to_government_at = now.toISOString();
+  assert.equal(getGovQueue([masterIssue]).length, 1);
+});

@@ -1,6 +1,6 @@
 import express from 'express';
 import { authenticate, authorize, ROLES } from '../middleware/auth.js';
-import { supabaseAdmin } from '../config/supabase.js';
+import { supabaseAdmin, createUserClient } from '../config/supabase.js';
 import { citizenLocationSchema, communityVoteSchema } from '../validators/schemas.js';
 import { sendSuccess, AppError } from '../utils/apiResponse.js';
 import {
@@ -17,11 +17,23 @@ const router = express.Router();
 // 1. Get current citizen's GPS location status (never exposes other users' locations)
 router.get('/location', authenticate, async (req, res, next) => {
   try {
-    const { data: loc, error } = await supabaseAdmin
+    let db = req.dbClient || supabaseAdmin;
+    let { data: loc, error } = await db
       .from('citizen_locations')
       .select('id, user_id, latitude, longitude, accuracy_meters, permission_status, captured_at, updated_at')
       .eq('user_id', req.profile.id)
       .maybeSingle();
+
+    if (error && error.code === '42501' && req.accessToken) {
+      db = createUserClient(req.accessToken);
+      const retry = await db
+        .from('citizen_locations')
+        .select('id, user_id, latitude, longitude, accuracy_meters, permission_status, captured_at, updated_at')
+        .eq('user_id', req.profile.id)
+        .maybeSingle();
+      loc = retry.data;
+      error = retry.error;
+    }
 
     if (error) throw error;
 
@@ -66,7 +78,8 @@ router.put('/location', authenticate, authorize(ROLES.CITIZEN), async (req, res,
 
     const capturedAt = parsed.captured_at ? new Date(parsed.captured_at).toISOString() : new Date().toISOString();
 
-    const { data: saved, error } = await supabaseAdmin
+    let db = req.dbClient || supabaseAdmin;
+    let { data: saved, error } = await db
       .from('citizen_locations')
       .upsert(
         {
@@ -82,7 +95,33 @@ router.put('/location', authenticate, authorize(ROLES.CITIZEN), async (req, res,
       .select('id, user_id, latitude, longitude, accuracy_meters, permission_status, captured_at, updated_at')
       .single();
 
+    if (error && error.code === '42501' && req.accessToken) {
+      db = createUserClient(req.accessToken);
+      const retry = await db
+        .from('citizen_locations')
+        .upsert(
+          {
+            user_id: req.profile.id,
+            latitude: parsed.latitude,
+            longitude: parsed.longitude,
+            accuracy_meters: parsed.accuracy_meters ?? null,
+            permission_status: 'granted',
+            captured_at: capturedAt,
+          },
+          { onConflict: 'user_id' }
+        )
+        .select('id, user_id, latitude, longitude, accuracy_meters, permission_status, captured_at, updated_at')
+        .single();
+      saved = retry.data;
+      error = retry.error;
+    }
+
     if (error) throw error;
+
+    console.info('[CommunityVerification] Citizen location updated:', {
+      citizen: `${req.profile.id.slice(0, 8)}...`,
+      accuracyMeters: saved.accuracy_meters,
+    });
 
     return sendSuccess(res, 'Your GPS location has been updated.', {
       location: saved,

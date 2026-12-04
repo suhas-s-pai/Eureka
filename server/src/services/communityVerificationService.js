@@ -51,6 +51,10 @@ export function isCitizenEligibleForVerification({
   return { eligible: true, distanceMeters };
 }
 
+function anonymizeId(id) {
+  return id ? `${String(id).slice(0, 8)}...` : 'unknown';
+}
+
 /**
  * Finds eligible active citizens within 1,000m using PostGIS RPC (with bounding-box + Haversine fallback)
  * and creates deduplicated verification requests & in-app notifications.
@@ -61,9 +65,10 @@ export async function findAndNotifyNearbyCitizens({
   categoryName,
   reporterId,
 }) {
-  if (!supabaseAdmin || !masterIssue) return { notifiedCount: 0 };
+  if (!supabaseAdmin || !masterIssue) return { notifiedCount: 0, eligibleCount: 0 };
 
   let eligibleCitizens = [];
+  const exclusionLog = [];
 
   const { data: rpcRows, error: rpcErr } = await supabaseAdmin.rpc('find_nearby_eligible_citizens', {
     p_lat: masterIssue.latitude,
@@ -73,23 +78,28 @@ export async function findAndNotifyNearbyCitizens({
     p_max_age_hours: LOCATION_FRESHNESS_HOURS,
   });
 
-  if (!rpcErr && Array.isArray(rpcRows)) {
+  if (rpcErr) {
+    console.warn('[CommunityVerification] find_nearby_eligible_citizens RPC error:', {
+      code: rpcErr.code,
+      message: rpcErr.message,
+    });
+  }
+
+  if (!rpcErr && Array.isArray(rpcRows) && rpcRows.length > 0) {
     eligibleCitizens = rpcRows;
   } else {
-    // Bounding-box + Haversine fallback (~1km is ~0.011 degrees)
-    const latDelta = 0.012;
-    const lngDelta = 0.015;
-    const cutoffIso = new Date(Date.now() - LOCATION_FRESHNESS_HOURS * 60 * 60 * 1000).toISOString();
-
-    const { data: candidates } = await supabaseAdmin
+    // Fallback & diagnostic inspection: evaluates citizen_locations via Haversine
+    // and records exact exclusion reasons (without logging coordinates).
+    const { data: candidates, error: candErr } = await supabaseAdmin
       .from('citizen_locations')
-      .select('user_id, latitude, longitude, captured_at, permission_status, profile:profiles!inner(id, role, account_status)')
-      .gte('latitude', masterIssue.latitude - latDelta)
-      .lte('latitude', masterIssue.latitude + latDelta)
-      .gte('longitude', masterIssue.longitude - lngDelta)
-      .lte('longitude', masterIssue.longitude + lngDelta)
-      .eq('permission_status', 'granted')
-      .gte('captured_at', cutoffIso);
+      .select('user_id, latitude, longitude, captured_at, permission_status, profile:profiles(id, role, account_status)');
+
+    if (candErr) {
+      console.error('[CommunityVerification] citizen_locations query failed:', {
+        code: candErr.code,
+        message: candErr.message,
+      });
+    }
 
     for (const row of candidates || []) {
       const check = isCitizenEligibleForVerification({
@@ -105,12 +115,24 @@ export async function findAndNotifyNearbyCitizens({
           distance_meters: check.distanceMeters,
           captured_at: row.captured_at,
         });
+      } else {
+        exclusionLog.push({
+          citizen: anonymizeId(row.user_id),
+          reason: check.reason,
+        });
       }
     }
   }
 
+  console.info('[CommunityVerification] Nearby citizen discovery:', {
+    masterIssueId: anonymizeId(masterIssue.id),
+    eligibleCount: eligibleCitizens.length,
+    eligibleCitizenIds: eligibleCitizens.map((c) => anonymizeId(c.user_id)),
+    excluded: exclusionLog,
+  });
+
   if (!eligibleCitizens.length) {
-    return { notifiedCount: 0 };
+    return { notifiedCount: 0, eligibleCount: 0, requestsCreated: 0 };
   }
 
   // Deduplicate against any existing requests for this master issue
@@ -120,12 +142,22 @@ export async function findAndNotifyNearbyCitizens({
     .eq('master_issue_id', masterIssue.id);
 
   const alreadyRequested = new Set((existingReqs || []).map((r) => r.citizen_user_id));
-  const freshTargets = eligibleCitizens.filter(
-    (c) => c.user_id && c.user_id !== reporterId && !alreadyRequested.has(c.user_id)
-  );
+  const freshTargets = [];
+  for (const c of eligibleCitizens) {
+    if (!c.user_id || c.user_id === reporterId) continue;
+    if (alreadyRequested.has(c.user_id)) {
+      exclusionLog.push({ citizen: anonymizeId(c.user_id), reason: 'duplicate_request' });
+      continue;
+    }
+    freshTargets.push(c);
+  }
 
   if (!freshTargets.length) {
-    return { notifiedCount: 0 };
+    console.info('[CommunityVerification] All eligible citizens already have requests:', {
+      masterIssueId: anonymizeId(masterIssue.id),
+      excluded: exclusionLog,
+    });
+    return { notifiedCount: 0, eligibleCount: eligibleCitizens.length, requestsCreated: 0 };
   }
 
   const requestRows = freshTargets.map((c) => ({
@@ -136,9 +168,17 @@ export async function findAndNotifyNearbyCitizens({
     status: 'pending',
   }));
 
-  await supabaseAdmin
+  const { data: insertedReqs, error: reqErr } = await supabaseAdmin
     .from('community_verification_requests')
-    .upsert(requestRows, { onConflict: 'master_issue_id,citizen_user_id', ignoreDuplicates: true });
+    .upsert(requestRows, { onConflict: 'master_issue_id,citizen_user_id', ignoreDuplicates: true })
+    .select('id');
+
+  if (reqErr) {
+    console.error('[CommunityVerification] Failed creating verification requests:', {
+      code: reqErr.code,
+      message: reqErr.message,
+    });
+  }
 
   const localityLabel = masterIssue.locality || 'your area';
   const issueLabel = (categoryName || masterIssue.title || 'infrastructure issue').toLowerCase();
@@ -157,15 +197,33 @@ export async function findAndNotifyNearbyCitizens({
     },
   }));
 
-  // Insert one-by-one or upsert safely; partial unique index prevents duplicates
+  let notificationsCreated = 0;
   for (const n of notificationRows) {
     const { error: nErr } = await supabaseAdmin.from('notifications').insert(n);
-    if (nErr && nErr.code !== '23505') {
-      console.warn('[CommunityVerification] Notification insert warning:', nErr.message);
+    if (!nErr) {
+      notificationsCreated += 1;
+    } else if (nErr.code !== '23505') {
+      console.warn('[CommunityVerification] Notification insert warning:', {
+        code: nErr.code,
+        message: nErr.message,
+        user: anonymizeId(n.user_id),
+      });
     }
   }
 
-  return { notifiedCount: freshTargets.length };
+  const requestsCreated = insertedReqs?.length ?? freshTargets.length;
+  console.info('[CommunityVerification] Dispatch summary:', {
+    masterIssueId: anonymizeId(masterIssue.id),
+    eligibleCount: eligibleCitizens.length,
+    requestsCreated,
+    notificationsCreated,
+  });
+
+  return {
+    notifiedCount: notificationsCreated,
+    eligibleCount: eligibleCitizens.length,
+    requestsCreated,
+  };
 }
 
 /**
