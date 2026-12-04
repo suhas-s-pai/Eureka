@@ -9,6 +9,18 @@ export default function MyReportsPage() {
   const [loading, setLoading] = useState(true);
   const [selected, setSelected] = useState(null);
 
+  const openReportDetail = async (report) => {
+    setSelected(report);
+    try {
+      const { data } = await api.get(`/reports/${report.id}`);
+      if (data?.data?.report) {
+        setSelected(data.data.report);
+      }
+    } catch {
+      // Keep list preview if detailed fetch fails
+    }
+  };
+
   useEffect(() => {
     api
       .get('/reports/my')
@@ -45,7 +57,7 @@ export default function MyReportsPage() {
                   </div>
                   <button
                     type="button"
-                    onClick={() => setSelected(r)}
+                    onClick={() => openReportDetail(r)}
                     className="inline-flex items-center gap-1 rounded-lg border border-stone-200 px-3 py-1.5 text-xs font-medium text-charcoal hover:bg-stone-100"
                   >
                     <Eye className="h-3.5 w-3.5" />
@@ -104,7 +116,7 @@ export default function MyReportsPage() {
                     <td className="px-4 py-3 text-right">
                       <button
                         type="button"
-                        onClick={() => setSelected(r)}
+                        onClick={() => openReportDetail(r)}
                         className="inline-flex items-center gap-1 rounded-lg border border-stone-200 px-2.5 py-1 text-xs font-medium text-charcoal hover:bg-stone-100"
                       >
                         <Eye className="h-3.5 w-3.5" />
@@ -132,37 +144,62 @@ export default function MyReportsPage() {
               </button>
             </div>
 
-            {/* 9-Stage Track Status Timeline */}
+            {/* Live Track Status Timeline */}
             {(() => {
               const st = selected.master_issue?.status || selected.status;
               const stages = [
                 { key: 'report_submitted', label: 'Report Submitted' },
-                { key: 'under_analysis', label: 'Under Government Review' },
-                { key: 'awaiting_verification', label: 'Verification Requested' },
-                { key: 'verified', label: 'Accepted' },
-                { key: 'assigned', label: 'Team Assigned' },
-                { key: 'in_progress', label: 'Work In Progress' },
-                { key: 'awaiting_repair_verification', label: 'Completion Submitted' },
+                { key: 'community_verification', label: 'Awaiting 2nd Citizen Confirmation' },
+                { key: 'under_analysis', label: 'Forwarded to Government Review' },
+                { key: 'verified', label: 'Verified by Government Official' },
+                { key: 'assignment', label: 'Repair Team / Field Engineer Assigned' },
+                { key: 'in_progress', label: 'Repair Work In Progress' },
+                { key: 'awaiting_repair_verification', label: 'Completion Proof Submitted' },
                 { key: 'resolved', label: 'Government Approved & Resolved' },
               ];
-              const idx = stages.findIndex((s) => s.key === st);
-              const activeIdx = idx === -1 ? (st === 'prioritised' ? 3 : st === 'work_order_created' ? 4 : 1) : idx;
+              const stageMap = {
+                report_submitted: 0,
+                community_verification: 1,
+                under_analysis: 2,
+                awaiting_verification: 2,
+                verified: 3,
+                prioritised: 3,
+                repair_requested: 4,
+                quotation_submitted: 4,
+                quotation_approved: 4,
+                inspection_assigned: 4,
+                inspection_submitted: 4,
+                work_order_created: 4,
+                assigned: 4,
+                in_progress: 5,
+                repair_completed: 6,
+                awaiting_repair_verification: 6,
+                resolved: 7,
+              };
+              const activeIdx = stageMap[st] ?? 1;
               return (
-                <div className="mt-4 rounded-lg border border-emerald-800/70 bg-[#071c12] p-3.5">
-                  <p className="mb-2 text-xs font-bold uppercase text-emerald-400">Live Status Timeline</p>
-                  <div className="space-y-1.5 text-xs">
-                    {stages.map((s, i) => (
-                      <div key={s.key} className="flex items-center gap-2">
-                        <span
-                          className={`h-2.5 w-2.5 rounded-full ${
-                            i <= activeIdx ? 'bg-emerald-400' : 'bg-emerald-900'
-                          }`}
-                        />
-                        <span className={i <= activeIdx ? 'font-semibold text-white' : 'text-emerald-200/45'}>
-                          {s.label}
-                        </span>
-                      </div>
-                    ))}
+                <div className="mt-4 space-y-3">
+                  {(st === 'community_verification' || !selected.master_issue_id) && (
+                    <div className="rounded-lg border border-amber-500/50 bg-amber-950/40 p-3 text-xs text-amber-200">
+                      Your report is recorded and visible here. Kudla Nirmaan requires confirmation from at least <strong>2 distinct citizens</strong> for the same incident before forwarding it to the government queue.
+                    </div>
+                  )}
+                  <div className="rounded-lg border border-emerald-800/70 bg-[#071c12] p-3.5">
+                    <p className="mb-2 text-xs font-bold uppercase text-emerald-400">Live Status Timeline</p>
+                    <div className="space-y-1.5 text-xs">
+                      {stages.map((s, i) => (
+                        <div key={s.key} className="flex items-center gap-2">
+                          <span
+                            className={`h-2.5 w-2.5 rounded-full ${
+                              i <= activeIdx ? 'bg-emerald-400' : 'bg-emerald-900'
+                            }`}
+                          />
+                          <span className={i <= activeIdx ? 'font-semibold text-white' : 'text-emerald-200/45'}>
+                            {s.label}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
                   </div>
                 </div>
               );

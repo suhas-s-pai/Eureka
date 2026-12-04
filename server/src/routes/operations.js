@@ -8,15 +8,30 @@ import {
   assignWorkOrderSchema,
   workProgressSchema,
   repairVerificationSchema,
+  createRepairRequestSchema,
+  respondRepairRequestSchema,
+  submitQuotationSchema,
+  reviewQuotationSchema,
 } from '../validators/schemas.js';
 import { sendSuccess, AppError } from '../utils/apiResponse.js';
 import { logAudit } from '../services/auditService.js';
+import {
+  isIssueVerified,
+  checkAndHandleActiveAssignments,
+  syncLinkedReportsStatus,
+  notifyLinkedCitizens,
+  notifyRoleUsers,
+  notifyTeamMembers,
+  userBelongsToTeam,
+  ACTIVE_WORK_ORDER_STATUSES,
+  ACTIVE_REPAIR_REQUEST_STATUSES,
+} from '../services/workflowGuards.js';
 
 const router = express.Router();
 
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 5 * 1024 * 1024, files: 4 },
+  limits: { fileSize: 5 * 1024 * 1024, files: 6 },
   fileFilter: (_req, file, cb) => {
     const allowed = ['image/jpeg', 'image/png', 'image/webp'];
     cb(allowed.includes(file.mimetype) ? null : new AppError('Only JPEG, PNG, WEBP allowed', 400), allowed.includes(file.mimetype));
@@ -33,6 +48,9 @@ async function uploadWorkPhoto(file, workOrderId, kind, userId, masterIssueId) {
   if (error) return null;
   const { data: pub } = supabaseAdmin.storage.from('kudla360-evidence').getPublicUrl(storagePath);
 
+  const mediaType =
+    kind === 'before' ? 'before_repair' : kind === 'during' ? 'during_repair' : 'after_repair';
+
   await supabaseAdmin.from('report_media').insert({
     master_issue_id: masterIssueId,
     storage_path: storagePath,
@@ -40,7 +58,7 @@ async function uploadWorkPhoto(file, workOrderId, kind, userId, masterIssueId) {
     file_name: file.originalname,
     mime_type: file.mimetype,
     file_size_bytes: file.size,
-    media_type: kind === 'before' ? 'before_repair' : 'after_repair',
+    media_type: mediaType,
     uploaded_by: userId,
   });
 
@@ -52,7 +70,8 @@ async function uploadWorkPhoto(file, workOrderId, kind, userId, masterIssueId) {
 // ============================================================================
 router.get('/resources/teams', authenticate, authorize(...OFFICIAL_ROLES), async (req, res, next) => {
   try {
-    const { data, error } = await supabaseAdmin
+    const { team_type, approved_only } = req.query;
+    let query = supabaseAdmin
       .from('maintenance_teams')
       .select(`
         *,
@@ -61,8 +80,68 @@ router.get('/resources/teams', authenticate, authorize(...OFFICIAL_ROLES), async
         members:team_members(id, role_in_team, user:profiles(id, full_name, email, role, account_status))
       `)
       .order('name', { ascending: true });
+
+    const { data, error } = await query;
     if (error) throw error;
-    return sendSuccess(res, 'Maintenance teams retrieved', { teams: data });
+
+    // Fetch live active assignments and completed jobs per team
+    const [{ data: activeAssignments }, { data: repairReqs }] = await Promise.all([
+      supabaseAdmin
+        .from('work_order_assignments')
+        .select('team_id, work_order:work_orders(id, status)'),
+      supabaseAdmin
+        .from('repair_requests')
+        .select('team_id, status')
+        .then((r) => r)
+        .catch(() => ({ data: [] })),
+    ]);
+
+    const statsByTeam = {};
+    for (const a of activeAssignments || []) {
+      if (!a.team_id || !a.work_order) continue;
+      if (!statsByTeam[a.team_id]) statsByTeam[a.team_id] = { activeWOs: 0, completedWOs: 0, activeRRs: 0 };
+      if (ACTIVE_WORK_ORDER_STATUSES.includes(a.work_order.status)) {
+        statsByTeam[a.team_id].activeWOs += 1;
+      } else if (['approved', 'resolved', 'completed'].includes(a.work_order.status)) {
+        statsByTeam[a.team_id].completedWOs += 1;
+      }
+    }
+
+    for (const rr of repairReqs || []) {
+      if (!rr.team_id) continue;
+      if (!statsByTeam[rr.team_id]) statsByTeam[rr.team_id] = { activeWOs: 0, completedWOs: 0, activeRRs: 0 };
+      if (ACTIVE_REPAIR_REQUEST_STATUSES.includes(rr.status)) {
+        statsByTeam[rr.team_id].activeRRs += 1;
+      }
+    }
+
+    let enriched = (data || []).map((t) => {
+      const s = statsByTeam[t.id] || { activeWOs: 0, completedWOs: 0, activeRRs: 0 };
+      const computedType = t.team_type || (t.leader_id ? 'external' : 'government');
+      const computedApproval = t.is_suspended ? 'suspended' : t.approval_status || 'approved';
+      const liveWorkload = Math.max(t.active_jobs_count || 0, s.activeWOs + s.activeRRs);
+      const completedTotal = Math.max(t.completed_jobs_count || 0, s.completedWOs);
+      return {
+        ...t,
+        team_type: computedType,
+        approval_status: computedApproval,
+        expertise:
+          t.expertise ||
+          (t.skills?.length ? t.skills.map((sk) => sk.skill_name).join(', ') : t.category || 'General Civil & Road Maintenance'),
+        active_workload: liveWorkload,
+        completed_jobs_count: completedTotal,
+        past_performance_score: Number(t.past_performance_score ?? 4.5),
+      };
+    });
+
+    if (team_type) {
+      enriched = enriched.filter((t) => t.team_type === team_type);
+    }
+    if (approved_only === 'true') {
+      enriched = enriched.filter((t) => t.approval_status === 'approved' && !t.is_suspended);
+    }
+
+    return sendSuccess(res, 'Maintenance teams retrieved', { teams: enriched });
   } catch (err) {
     return next(err);
   }
@@ -116,6 +195,484 @@ router.get('/budgets', authenticate, authorize(...OFFICIAL_ROLES), async (req, r
     return next(err);
   }
 });
+
+// ============================================================================
+// REPAIR REQUESTS & QUOTATION WORKFLOW (Option 1: Hire a Repair Team)
+// ============================================================================
+router.get('/repair-requests', authenticate, authorize(...OFFICIAL_ROLES), async (req, res, next) => {
+  try {
+    const { master_issue_id, status } = req.query;
+    let query = supabaseAdmin
+      .from('repair_requests')
+      .select(`
+        *,
+        master_issue:master_issues(
+          id, issue_code, title, description, locality, address, latitude, longitude, risk_score, priority_level, is_emergency, status,
+          category:issue_categories(id, name, slug),
+          media:report_media(id, public_url, media_type)
+        ),
+        team:maintenance_teams(id, name, category, expertise, service_area, base_locality, status, contact_phone, team_type, approval_status),
+        work_order:work_orders!repair_requests_work_order_id_fkey(id, work_order_code, status)
+      `)
+      .order('created_at', { ascending: false });
+
+    if (master_issue_id) query = query.eq('master_issue_id', master_issue_id);
+    if (status) query = query.eq('status', status);
+
+    const { data, error } = await query;
+    if (error) throw error;
+
+    let requests = data || [];
+    if (req.profile.role === ROLES.CONTRACTOR) {
+      const [{ data: myTeams }, { data: ledTeams }] = await Promise.all([
+        supabaseAdmin.from('team_members').select('team_id').eq('user_id', req.profile.id),
+        supabaseAdmin.from('maintenance_teams').select('id').eq('leader_id', req.profile.id),
+      ]);
+      const myTeamIds = new Set([
+        ...(myTeams || []).map((t) => t.team_id),
+        ...(ledTeams || []).map((t) => t.id),
+      ]);
+      requests = requests.filter((r) => myTeamIds.has(r.team_id));
+    }
+
+    return sendSuccess(res, 'Repair requests retrieved', { repair_requests: requests });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+router.post(
+  '/repair-requests',
+  authenticate,
+  authorize(ROLES.GOVERNMENT_ADMIN, ROLES.DEPARTMENT_OFFICER, ROLES.MAINTENANCE_SUPERVISOR),
+  async (req, res, next) => {
+    try {
+      const parsed = createRepairRequestSchema.parse(req.body);
+
+      const { data: issue, error: issueErr } = await supabaseAdmin
+        .from('master_issues')
+        .select('id, issue_code, title, status, verification_status, department_id, category:issue_categories(slug, name)')
+        .eq('id', parsed.master_issue_id)
+        .single();
+
+      if (issueErr || !issue) throw new AppError('Master issue not found', 404);
+      if (!isIssueVerified(issue)) {
+        throw new AppError('Verify the complaint before sending a repair request to an external team.', 400);
+      }
+
+      const { data: team, error: teamErr } = await supabaseAdmin
+        .from('maintenance_teams')
+        .select('*')
+        .eq('id', parsed.team_id)
+        .single();
+
+      if (teamErr || !team) throw new AppError('Repair team not found', 404);
+      if (team.is_suspended || team.approval_status === 'suspended' || team.approval_status === 'rejected') {
+        throw new AppError(`Cannot assign: repair team "${team.name}" is not approved/active.`, 400);
+      }
+
+      const dupResult = await checkAndHandleActiveAssignments({
+        db: supabaseAdmin,
+        masterIssueId: parsed.master_issue_id,
+        allowReassignment: parsed.allow_reassignment,
+        reassignmentReason: parsed.reassignment_reason,
+      });
+
+      const { data: repairRequest, error } = await supabaseAdmin
+        .from('repair_requests')
+        .insert({
+          master_issue_id: parsed.master_issue_id,
+          team_id: parsed.team_id,
+          requested_by: req.profile.id,
+          scope_notes: parsed.scope_notes,
+          priority_note: parsed.priority_note || null,
+          target_date: parsed.target_date || null,
+          quotation_required: parsed.quotation_required,
+          status: 'pending_team_response',
+        })
+        .select('*')
+        .single();
+
+      if (error) throw error;
+
+      const now = new Date().toISOString();
+      await supabaseAdmin
+        .from('master_issues')
+        .update({
+          execution_path: 'hire_repair_team',
+          execution_path_selected_by: req.profile.id,
+          execution_path_selected_at: now,
+          status: 'repair_requested',
+        })
+        .eq('id', parsed.master_issue_id);
+
+      await syncLinkedReportsStatus(supabaseAdmin, parsed.master_issue_id, { status: 'repair_requested' });
+
+      await notifyTeamMembers(supabaseAdmin, parsed.team_id, {
+        title: `New Pothole Repair Request: ${repairRequest.request_code}`,
+        message: `${issue.issue_code} (${issue.title}) — Please accept or reject the request and submit your quotation.`,
+        type: 'repair',
+        relatedIssueId: parsed.master_issue_id,
+      });
+
+      await notifyLinkedCitizens(supabaseAdmin, parsed.master_issue_id, {
+        title: `Repair Team Requested (${issue.issue_code})`,
+        message: `Government selected approved repair team "${team.name}" for your reported pothole.`,
+        type: 'repair',
+      });
+
+      await logAudit({
+        user: req.profile,
+        action: dupResult.hasConflicts ? 'REPAIR_REQUEST_REASSIGNED' : 'REPAIR_REQUEST_SENT',
+        entityType: 'repair_request',
+        entityId: repairRequest.id,
+        relatedIssueId: parsed.master_issue_id,
+        newValue: {
+          request_code: repairRequest.request_code,
+          team_id: team.id,
+          team_name: team.name,
+          superseded: dupResult.conflicts,
+        },
+        reason: parsed.reassignment_reason || parsed.scope_notes,
+      });
+
+      return sendSuccess(res, 'Repair request sent to approved repair team', { repair_request: repairRequest }, 201);
+    } catch (err) {
+      return next(err);
+    }
+  }
+);
+
+router.post(
+  '/repair-requests/:id/respond',
+  authenticate,
+  authorize(ROLES.CONTRACTOR, ROLES.MAINTENANCE_SUPERVISOR, ROLES.GOVERNMENT_ADMIN),
+  async (req, res, next) => {
+    try {
+      const parsed = respondRepairRequestSchema.parse(req.body);
+      const { data: rr, error: fetchErr } = await supabaseAdmin
+        .from('repair_requests')
+        .select('*, team:maintenance_teams(id, name), master_issue:master_issues(id, issue_code, title)')
+        .eq('id', req.params.id)
+        .single();
+
+      if (fetchErr || !rr) throw new AppError('Repair request not found', 404);
+      if (rr.status !== 'pending_team_response') {
+        throw new AppError(`Cannot respond to repair request in status "${rr.status}".`, 400);
+      }
+
+      if (req.profile.role === ROLES.CONTRACTOR) {
+        const belongs = await userBelongsToTeam(supabaseAdmin, req.profile.id, rr.team_id);
+        if (!belongs) {
+          throw new AppError('Access denied: this repair request is not assigned to your team.', 403);
+        }
+      }
+
+      if (parsed.decision === 'reject' && (!parsed.note || parsed.note.trim().length < 5)) {
+        throw new AppError('Please provide a rejection reason (minimum 5 characters).', 400);
+      }
+
+      const isAccepted = parsed.decision === 'accept';
+      const nextStatus = isAccepted ? 'accepted' : 'rejected_by_team';
+
+      const { data: updated, error } = await supabaseAdmin
+        .from('repair_requests')
+        .update({
+          status: nextStatus,
+          team_responded_by: req.profile.id,
+          team_responded_at: new Date().toISOString(),
+          team_response_note: parsed.note?.trim() || null,
+        })
+        .eq('id', rr.id)
+        .select('*')
+        .single();
+
+      if (error) throw error;
+
+      if (!isAccepted) {
+        await supabaseAdmin
+          .from('master_issues')
+          .update({ status: 'verified' })
+          .eq('id', rr.master_issue_id);
+        await syncLinkedReportsStatus(supabaseAdmin, rr.master_issue_id, { status: 'verified' });
+      }
+
+      await notifyRoleUsers(supabaseAdmin, [ROLES.GOVERNMENT_ADMIN, ROLES.DEPARTMENT_OFFICER], {
+        title: `Repair Request ${rr.request_code} ${isAccepted ? 'Accepted' : 'Rejected'}`,
+        message: `${rr.team?.name || 'Repair Team'} ${isAccepted ? 'accepted' : 'rejected'} ${rr.master_issue?.issue_code}.`,
+        type: 'repair',
+        relatedIssueId: rr.master_issue_id,
+      });
+
+      await logAudit({
+        user: req.profile,
+        action: isAccepted ? 'REPAIR_REQUEST_ACCEPTED' : 'REPAIR_REQUEST_REJECTED',
+        entityType: 'repair_request',
+        entityId: rr.id,
+        relatedIssueId: rr.master_issue_id,
+        newValue: { status: nextStatus, team_id: rr.team_id },
+        reason: parsed.note?.trim() || null,
+      });
+
+      return sendSuccess(
+        res,
+        isAccepted ? 'Repair request accepted. Please submit quotation.' : 'Repair request rejected.',
+        { repair_request: updated }
+      );
+    } catch (err) {
+      return next(err);
+    }
+  }
+);
+
+router.post(
+  '/repair-requests/:id/quotation',
+  authenticate,
+  authorize(ROLES.CONTRACTOR, ROLES.MAINTENANCE_SUPERVISOR, ROLES.GOVERNMENT_ADMIN),
+  async (req, res, next) => {
+    try {
+      const parsed = submitQuotationSchema.parse(req.body);
+      const { data: rr, error: fetchErr } = await supabaseAdmin
+        .from('repair_requests')
+        .select('*, team:maintenance_teams(id, name), master_issue:master_issues(id, issue_code, title)')
+        .eq('id', req.params.id)
+        .single();
+
+      if (fetchErr || !rr) throw new AppError('Repair request not found', 404);
+      if (!['accepted', 'quotation_rejected'].includes(rr.status)) {
+        throw new AppError(`Quotation can only be submitted after acceptance (current status: ${rr.status}).`, 400);
+      }
+
+      if (req.profile.role === ROLES.CONTRACTOR) {
+        const belongs = await userBelongsToTeam(supabaseAdmin, req.profile.id, rr.team_id);
+        if (!belongs) {
+          throw new AppError('Access denied: this repair request is not assigned to your team.', 403);
+        }
+      }
+
+      const { data: updated, error } = await supabaseAdmin
+        .from('repair_requests')
+        .update({
+          status: 'quotation_submitted',
+          quoted_amount: parsed.quoted_amount,
+          estimated_duration_days: parsed.estimated_duration_days,
+          proposed_method: parsed.proposed_method,
+          materials_breakdown: parsed.materials_breakdown,
+          quotation_notes: parsed.quotation_notes || null,
+          quotation_submitted_by: req.profile.id,
+          quotation_submitted_at: new Date().toISOString(),
+        })
+        .eq('id', rr.id)
+        .select('*')
+        .single();
+
+      if (error) throw error;
+
+      await supabaseAdmin
+        .from('master_issues')
+        .update({ status: 'quotation_submitted' })
+        .eq('id', rr.master_issue_id);
+      await syncLinkedReportsStatus(supabaseAdmin, rr.master_issue_id, { status: 'quotation_submitted' });
+
+      await notifyRoleUsers(supabaseAdmin, [ROLES.GOVERNMENT_ADMIN, ROLES.DEPARTMENT_OFFICER], {
+        title: `Quotation Submitted: ${rr.request_code}`,
+        message: `${rr.team?.name} quoted ₹${Number(parsed.quoted_amount).toLocaleString()} (${parsed.estimated_duration_days} days) for ${rr.master_issue?.issue_code}.`,
+        type: 'verification',
+        relatedIssueId: rr.master_issue_id,
+      });
+
+      await logAudit({
+        user: req.profile,
+        action: 'REPAIR_QUOTATION_SUBMITTED',
+        entityType: 'repair_request',
+        entityId: rr.id,
+        relatedIssueId: rr.master_issue_id,
+        newValue: {
+          quoted_amount: parsed.quoted_amount,
+          estimated_duration_days: parsed.estimated_duration_days,
+          proposed_method: parsed.proposed_method,
+        },
+        reason: parsed.quotation_notes || null,
+      });
+
+      return sendSuccess(res, 'Quotation submitted for government review', { repair_request: updated });
+    } catch (err) {
+      return next(err);
+    }
+  }
+);
+
+router.post(
+  '/repair-requests/:id/review-quotation',
+  authenticate,
+  authorize(ROLES.GOVERNMENT_ADMIN, ROLES.DEPARTMENT_OFFICER),
+  async (req, res, next) => {
+    try {
+      const parsed = reviewQuotationSchema.parse(req.body);
+      const { data: rr, error: fetchErr } = await supabaseAdmin
+        .from('repair_requests')
+        .select('*, team:maintenance_teams(id, name, leader_id, active_jobs_count), master_issue:master_issues(id, issue_code, title, description, department_id)')
+        .eq('id', req.params.id)
+        .single();
+
+      if (fetchErr || !rr) throw new AppError('Repair request not found', 404);
+      if (rr.status !== 'quotation_submitted' && !(rr.status === 'accepted' && !rr.quotation_required)) {
+        throw new AppError(`Cannot review quotation when status is "${rr.status}".`, 400);
+      }
+
+      const now = new Date().toISOString();
+      if (parsed.decision === 'reject') {
+        if (!parsed.review_notes || parsed.review_notes.trim().length < 5) {
+          throw new AppError('Please provide a quotation rejection reason (minimum 5 characters).', 400);
+        }
+
+        const { data: updated, error } = await supabaseAdmin
+          .from('repair_requests')
+          .update({
+            status: 'quotation_rejected',
+            quotation_reviewed_by: req.profile.id,
+            quotation_reviewed_at: now,
+            quotation_review_notes: parsed.review_notes.trim(),
+          })
+          .eq('id', rr.id)
+          .select('*')
+          .single();
+
+        if (error) throw error;
+
+        await notifyTeamMembers(supabaseAdmin, rr.team_id, {
+          title: `Quotation Rejected: ${rr.request_code}`,
+          message: `Government rejected your quotation for ${rr.master_issue?.issue_code}. Notes: ${parsed.review_notes.trim()}`,
+          type: 'repair',
+          relatedIssueId: rr.master_issue_id,
+        });
+
+        await logAudit({
+          user: req.profile,
+          action: 'REPAIR_QUOTATION_REJECTED',
+          entityType: 'repair_request',
+          entityId: rr.id,
+          relatedIssueId: rr.master_issue_id,
+          reason: parsed.review_notes.trim(),
+        });
+
+        return sendSuccess(res, 'Quotation rejected and returned to repair team', { repair_request: updated });
+      }
+
+      // Approve quotation & create work order
+      const issue = rr.master_issue;
+      const { data: budget } = await supabaseAdmin
+        .from('budgets')
+        .select('id')
+        .eq('department_id', issue.department_id)
+        .maybeSingle();
+
+      const targetDate =
+        parsed.target_completion_date ||
+        rr.target_date ||
+        (rr.estimated_duration_days
+          ? new Date(Date.now() + rr.estimated_duration_days * 86400000).toISOString().slice(0, 10)
+          : null);
+
+      const { data: wo, error: woErr } = await supabaseAdmin
+        .from('work_orders')
+        .insert({
+          master_issue_id: rr.master_issue_id,
+          department_id: issue.department_id,
+          budget_id: budget?.id || null,
+          repair_request_id: rr.id,
+          assignment_mode: 'external_repair_team',
+          created_by: req.profile.id,
+          approved_by: req.profile.id,
+          contractor_id: rr.team?.leader_id || null,
+          title: `Pothole Repair: ${issue.title}`,
+          work_description: rr.proposed_method || rr.scope_notes || issue.description,
+          instructions: [rr.scope_notes, parsed.review_notes].filter(Boolean).join('\nGov Approval Note: '),
+          required_equipment: rr.materials_breakdown || null,
+          estimated_cost: Number(rr.quoted_amount || 0),
+          approved_budget: Number(rr.quoted_amount || 0),
+          status: 'assigned',
+          start_date: now.slice(0, 10),
+          target_completion_date: targetDate,
+        })
+        .select('*')
+        .single();
+
+      if (woErr) throw woErr;
+
+      await supabaseAdmin.from('work_order_assignments').insert({
+        work_order_id: wo.id,
+        team_id: rr.team_id,
+        contractor_id: rr.team?.leader_id || null,
+        assigned_by: req.profile.id,
+        notes: parsed.review_notes || rr.scope_notes,
+      });
+
+      const { data: updatedRr, error: rrUpdErr } = await supabaseAdmin
+        .from('repair_requests')
+        .update({
+          status: 'work_order_created',
+          quotation_reviewed_by: req.profile.id,
+          quotation_reviewed_at: now,
+          quotation_review_notes: parsed.review_notes?.trim() || 'Quotation approved and work order issued.',
+          work_order_id: wo.id,
+        })
+        .eq('id', rr.id)
+        .select('*')
+        .single();
+
+      if (rrUpdErr) throw rrUpdErr;
+
+      await supabaseAdmin
+        .from('maintenance_teams')
+        .update({ active_jobs_count: (rr.team?.active_jobs_count || 0) + 1 })
+        .eq('id', rr.team_id);
+
+      await supabaseAdmin
+        .from('master_issues')
+        .update({ status: 'assigned' })
+        .eq('id', rr.master_issue_id);
+      await syncLinkedReportsStatus(supabaseAdmin, rr.master_issue_id, { status: 'assigned' });
+
+      await notifyTeamMembers(supabaseAdmin, rr.team_id, {
+        title: `Quotation Approved & Work Order Issued: ${wo.work_order_code}`,
+        message: `Your quotation for ${issue.issue_code} was approved. Begin repair and upload before/during/after photos.`,
+        type: 'repair',
+        relatedIssueId: rr.master_issue_id,
+      });
+
+      await notifyLinkedCitizens(supabaseAdmin, rr.master_issue_id, {
+        title: `Work Order Issued (${issue.issue_code})`,
+        message: `Quotation approved for "${rr.team?.name}". Repair work order ${wo.work_order_code} has been assigned.`,
+        type: 'repair',
+      });
+
+      await logAudit({
+        user: req.profile,
+        action: 'REPAIR_QUOTATION_APPROVED_WORK_ORDER_CREATED',
+        entityType: 'work_order',
+        entityId: wo.id,
+        relatedIssueId: rr.master_issue_id,
+        newValue: {
+          repair_request_id: rr.id,
+          work_order_code: wo.work_order_code,
+          approved_budget: wo.approved_budget,
+          team_id: rr.team_id,
+        },
+        reason: parsed.review_notes?.trim() || 'Quotation approved',
+      });
+
+      return sendSuccess(
+        res,
+        'Quotation approved and work order created',
+        { repair_request: updatedRr, work_order: wo },
+        201
+      );
+    } catch (err) {
+      return next(err);
+    }
+  }
+);
 
 // ============================================================================
 // WORK ORDERS & REPAIR WORKFLOW
@@ -173,11 +730,18 @@ router.post(
 
       const { data: issue } = await supabaseAdmin
         .from('master_issues')
-        .select('id, department_id, issue_code')
+        .select('id, department_id, issue_code, title')
         .eq('id', parsed.master_issue_id)
         .single();
 
       if (!issue) throw new AppError('Master issue not found', 404);
+
+      const dupResult = await checkAndHandleActiveAssignments({
+        db: supabaseAdmin,
+        masterIssueId: parsed.master_issue_id,
+        allowReassignment: Boolean(req.body.allow_reassignment),
+        reassignmentReason: req.body.reassignment_reason,
+      });
 
       const deptId = parsed.department_id || issue.department_id;
       const { data: budget } = await supabaseAdmin
@@ -192,6 +756,7 @@ router.post(
           master_issue_id: parsed.master_issue_id,
           department_id: deptId,
           budget_id: budget?.id || null,
+          assignment_mode: req.body.assignment_mode || 'standard',
           created_by: req.profile.id,
           approved_by: req.profile.id,
           title: parsed.title,
@@ -219,26 +784,20 @@ router.post(
           notes: req.body.instructions || null,
         });
 
-        // Notify team members
-        const { data: members } = await supabaseAdmin
-          .from('team_members')
-          .select('user_id')
-          .eq('team_id', req.body.team_id);
-        for (const m of members || []) {
-          await supabaseAdmin.from('notifications').insert({
-            user_id: m.user_id,
-            title: `New Work Order Assigned: ${wo.work_order_code}`,
-            message: `${wo.title} (${issue.issue_code}) has been assigned to your team.`,
-            type: 'repair',
-            related_issue_id: parsed.master_issue_id,
-          });
-        }
+        await notifyTeamMembers(supabaseAdmin, req.body.team_id, {
+          title: `New Work Order Assigned: ${wo.work_order_code}`,
+          message: `${wo.title} (${issue.issue_code}) has been assigned to your team.`,
+          type: 'repair',
+          relatedIssueId: parsed.master_issue_id,
+        });
       }
 
+      const nextStatus = req.body.team_id ? 'assigned' : 'work_order_created';
       await supabaseAdmin
         .from('master_issues')
-        .update({ status: req.body.team_id ? 'assigned' : 'work_order_created' })
+        .update({ status: nextStatus })
         .eq('id', parsed.master_issue_id);
+      await syncLinkedReportsStatus(supabaseAdmin, parsed.master_issue_id, { status: nextStatus });
 
       await logAudit({
         user: req.profile,
@@ -246,7 +805,13 @@ router.post(
         entityType: 'work_order',
         entityId: wo.id,
         relatedIssueId: parsed.master_issue_id,
-        newValue: { work_order_code: wo.work_order_code, estimated_cost: wo.estimated_cost, team_id: req.body.team_id || null },
+        newValue: {
+          work_order_code: wo.work_order_code,
+          estimated_cost: wo.estimated_cost,
+          team_id: req.body.team_id || null,
+          superseded: dupResult.conflicts,
+        },
+        reason: req.body.reassignment_reason || null,
       });
 
       return sendSuccess(res, 'Work order created successfully', { work_order: wo }, 201);
@@ -356,6 +921,7 @@ router.post(
         .from('master_issues')
         .update({ status: 'in_progress' })
         .eq('id', wo.master_issue_id);
+      await syncLinkedReportsStatus(supabaseAdmin, wo.master_issue_id, { status: 'in_progress' });
 
       await logAudit({
         user: req.profile,
@@ -372,13 +938,14 @@ router.post(
   }
 );
 
-// Worker Upload Completion Proof (Before + After photos to kudla360-evidence)
+// Worker Upload Completion Proof (Before + During + After photos to kudla360-evidence)
 router.post(
   '/work-orders/:id/submit-completion',
   authenticate,
   authorize(ROLES.CONTRACTOR, ROLES.MAINTENANCE_SUPERVISOR, ROLES.DEPARTMENT_OFFICER, ROLES.GOVERNMENT_ADMIN),
   upload.fields([
     { name: 'before_image', maxCount: 2 },
+    { name: 'during_image', maxCount: 2 },
     { name: 'after_image', maxCount: 2 },
   ]),
   async (req, res, next) => {
@@ -387,12 +954,19 @@ router.post(
       if (!wo) throw new AppError('Work order not found', 404);
 
       const beforeFiles = req.files?.before_image || [];
+      const duringFiles = req.files?.during_image || [];
       const afterFiles = req.files?.after_image || [];
 
       const beforeUrls = [];
       for (const f of beforeFiles) {
         const u = await uploadWorkPhoto(f, wo.id, 'before', req.profile.id, wo.master_issue_id);
         if (u) beforeUrls.push(u);
+      }
+
+      const duringUrls = [];
+      for (const f of duringFiles) {
+        const u = await uploadWorkPhoto(f, wo.id, 'during', req.profile.id, wo.master_issue_id);
+        if (u) duringUrls.push(u);
       }
 
       const afterUrls = [];
@@ -404,7 +978,7 @@ router.post(
       const statusNote = req.body.completion_description || req.body.remarks || 'Repair work completed and submitted for government approval.';
       const costIncurred = Number(req.body.actual_cost_incurred || 0);
 
-      const { data: progress, error } = await supabaseAdmin
+      let { data: progress, error } = await supabaseAdmin
         .from('work_progress')
         .insert({
           work_order_id: wo.id,
@@ -413,10 +987,29 @@ router.post(
           status_note: statusNote,
           actual_cost_incurred: costIncurred,
           before_media_urls: beforeUrls,
+          during_media_urls: duringUrls,
           after_media_urls: afterUrls,
         })
         .select('*')
         .single();
+
+      if (error && error.code === '42703') {
+        const retry = await supabaseAdmin
+          .from('work_progress')
+          .insert({
+            work_order_id: wo.id,
+            updated_by: req.profile.id,
+            progress_percent: 100,
+            status_note: statusNote,
+            actual_cost_incurred: costIncurred,
+            before_media_urls: beforeUrls,
+            after_media_urls: afterUrls,
+          })
+          .select('*')
+          .single();
+        progress = retry.data;
+        error = retry.error;
+      }
 
       if (error) throw error;
 
@@ -435,23 +1028,14 @@ router.post(
         .from('master_issues')
         .update({ status: 'awaiting_repair_verification' })
         .eq('id', wo.master_issue_id);
+      await syncLinkedReportsStatus(supabaseAdmin, wo.master_issue_id, { status: 'awaiting_repair_verification' });
 
-      // Notify government admins
-      const { data: admins } = await supabaseAdmin
-        .from('profiles')
-        .select('id')
-        .in('role', [ROLES.GOVERNMENT_ADMIN, ROLES.DEPARTMENT_OFFICER])
-        .eq('account_status', 'active');
-
-      for (const adm of admins || []) {
-        await supabaseAdmin.from('notifications').insert({
-          user_id: adm.id,
-          title: `Completion Submitted: ${wo.work_order_code}`,
-          message: `Repair team submitted completion proof for ${wo.title}. Awaiting government verification.`,
-          type: 'verification',
-          related_issue_id: wo.master_issue_id,
-        });
-      }
+      await notifyRoleUsers(supabaseAdmin, [ROLES.GOVERNMENT_ADMIN, ROLES.DEPARTMENT_OFFICER], {
+        title: `Completion Submitted: ${wo.work_order_code}`,
+        message: `Repair team submitted completion proof for ${wo.title}. Awaiting government verification.`,
+        type: 'verification',
+        relatedIssueId: wo.master_issue_id,
+      });
 
       await logAudit({
         user: req.profile,
@@ -459,13 +1043,18 @@ router.post(
         entityType: 'work_order',
         entityId: wo.id,
         relatedIssueId: wo.master_issue_id,
-        newValue: { before_photos: beforeUrls.length, after_photos: afterUrls.length },
+        newValue: {
+          before_photos: beforeUrls.length,
+          during_photos: duringUrls.length,
+          after_photos: afterUrls.length,
+        },
         reason: statusNote,
       });
 
       return sendSuccess(res, 'Completion evidence submitted for government approval', {
         progress,
         before_urls: beforeUrls,
+        during_urls: duringUrls,
         after_urls: afterUrls,
       });
     } catch (err) {
@@ -478,11 +1067,41 @@ router.post(
   '/work-orders/:id/progress',
   authenticate,
   authorize(ROLES.CONTRACTOR, ROLES.MAINTENANCE_SUPERVISOR, ROLES.DEPARTMENT_OFFICER, ROLES.GOVERNMENT_ADMIN),
+  upload.fields([
+    { name: 'before_image', maxCount: 2 },
+    { name: 'during_image', maxCount: 2 },
+    { name: 'after_image', maxCount: 2 },
+  ]),
   async (req, res, next) => {
     try {
-      const parsed = workProgressSchema.parse(req.body);
+      const bodyPayload = {
+        ...req.body,
+        mark_completed: req.body.mark_completed === true || req.body.mark_completed === 'true',
+        materials_used: Array.isArray(req.body.materials_used)
+          ? req.body.materials_used
+          : typeof req.body.materials_used === 'string' && req.body.materials_used.trim()
+          ? req.body.materials_used.split(',').map((s) => s.trim()).filter(Boolean)
+          : [],
+      };
+      const parsed = workProgressSchema.parse(bodyPayload);
       const { data: wo } = await supabaseAdmin.from('work_orders').select('*').eq('id', req.params.id).single();
       if (!wo) throw new AppError('Work order not found', 404);
+
+      const beforeUrls = [];
+      for (const f of req.files?.before_image || []) {
+        const u = await uploadWorkPhoto(f, wo.id, 'before', req.profile.id, wo.master_issue_id);
+        if (u) beforeUrls.push(u);
+      }
+      const duringUrls = [];
+      for (const f of req.files?.during_image || []) {
+        const u = await uploadWorkPhoto(f, wo.id, 'during', req.profile.id, wo.master_issue_id);
+        if (u) duringUrls.push(u);
+      }
+      const afterUrls = [];
+      for (const f of req.files?.after_image || []) {
+        const u = await uploadWorkPhoto(f, wo.id, 'after', req.profile.id, wo.master_issue_id);
+        if (u) afterUrls.push(u);
+      }
 
       const { data: progress, error } = await supabaseAdmin
         .from('work_progress')
@@ -493,6 +1112,9 @@ router.post(
           status_note: parsed.status_note,
           materials_used: parsed.materials_used,
           actual_cost_incurred: parsed.actual_cost_incurred,
+          before_media_urls: beforeUrls,
+          during_media_urls: duringUrls,
+          after_media_urls: afterUrls,
         })
         .select('*')
         .single();
@@ -508,16 +1130,21 @@ router.post(
         .from('work_orders')
         .update({
           status: newStatus,
+          started_at: wo.started_at || new Date().toISOString(),
           actual_cost: Number(wo.actual_cost || 0) + Number(parsed.actual_cost_incurred || 0),
           actual_completion_date:
             newStatus === 'awaiting_government_approval' ? new Date().toISOString().slice(0, 10) : null,
         })
         .eq('id', wo.id);
 
+      const nextIssueStatus =
+        newStatus === 'awaiting_government_approval' ? 'awaiting_repair_verification' : 'in_progress';
+
       await supabaseAdmin
         .from('master_issues')
-        .update({ status: newStatus === 'awaiting_government_approval' ? 'awaiting_repair_verification' : 'in_progress' })
+        .update({ status: nextIssueStatus })
         .eq('id', wo.master_issue_id);
+      await syncLinkedReportsStatus(supabaseAdmin, wo.master_issue_id, { status: nextIssueStatus });
 
       await logAudit({
         user: req.profile,
@@ -525,7 +1152,11 @@ router.post(
         entityType: 'work_order',
         entityId: wo.id,
         relatedIssueId: wo.master_issue_id,
-        newValue: { progress_percent: parsed.progress_percent, status: newStatus },
+        newValue: {
+          progress_percent: parsed.progress_percent,
+          status: newStatus,
+          photos: { before: beforeUrls.length, during: duringUrls.length, after: afterUrls.length },
+        },
         reason: parsed.status_note,
       });
 
@@ -591,6 +1222,32 @@ router.post(
           reopened_count: isApproved ? issue?.reopened_count || 0 : (issue?.reopened_count || 0) + 1,
         })
         .eq('id', wo.master_issue_id);
+
+      await syncLinkedReportsStatus(supabaseAdmin, wo.master_issue_id, { status: nextStatus });
+
+      if (isApproved) {
+        const { data: woAssigns } = await supabaseAdmin
+          .from('work_order_assignments')
+          .select('team_id')
+          .eq('work_order_id', wo.id);
+        for (const a of woAssigns || []) {
+          if (!a.team_id) continue;
+          const { data: teamRow } = await supabaseAdmin
+            .from('maintenance_teams')
+            .select('active_jobs_count, completed_jobs_count')
+            .eq('id', a.team_id)
+            .maybeSingle();
+          if (teamRow) {
+            await supabaseAdmin
+              .from('maintenance_teams')
+              .update({
+                active_jobs_count: Math.max(0, (teamRow.active_jobs_count || 1) - 1),
+                completed_jobs_count: (teamRow.completed_jobs_count || 0) + 1,
+              })
+              .eq('id', a.team_id);
+          }
+        }
+      }
 
       // Find latest completion photo URL if available
       const latestProgress = (wo.progress || []).sort(

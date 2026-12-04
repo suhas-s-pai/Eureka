@@ -66,3 +66,15 @@
     @apply w-full rounded-lg border border-emerald-700/70 bg-[#071c12] px-3 py-2 text-sm text-white placeholder-emerald-300/50 transition-colors focus:border-emerald-400 focus:outline-none focus:ring-1 focus:ring-emerald-400;
   }
 }
+
+/* Native <dialog> modal scroll containment & backdrop */
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog::backdrop {
+  background-color: rgba(4, 14, 9, 0.78);
+  backdrop-filter: blur(3px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}

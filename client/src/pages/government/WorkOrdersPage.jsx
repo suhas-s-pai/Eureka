@@ -157,6 +157,7 @@ export default function WorkOrdersPage() {
               )[0];
               const citizenPhoto = reviewTarget.master_issue?.media?.find((m) => m.media_type === 'evidence')?.public_url;
               const beforePhoto = latestProgress?.before_media_urls?.[0];
+              const duringPhoto = latestProgress?.during_media_urls?.[0];
               const afterPhoto = latestProgress?.after_media_urls?.[0];
 
               return (
@@ -165,7 +166,7 @@ export default function WorkOrdersPage() {
                   <p className="text-emerald-200/80">
                     Worker Notes: {latestProgress?.status_note || 'No completion notes submitted yet.'}
                   </p>
-                  <div className="grid gap-3 sm:grid-cols-3">
+                  <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
                     <div>
                       <p className="mb-1 text-[11px] text-emerald-300/75">Original Citizen Photo</p>
                       {citizenPhoto ? (
@@ -178,6 +179,14 @@ export default function WorkOrdersPage() {
                       <p className="mb-1 text-[11px] text-emerald-300/75">Before Repair Photo</p>
                       {beforePhoto ? (
                         <img src={beforePhoto} alt="Before" className="h-28 w-full rounded object-cover" />
+                      ) : (
+                        <div className="flex h-28 items-center justify-center rounded bg-emerald-950 text-emerald-500">None</div>
+                      )}
+                    </div>
+                    <div>
+                      <p className="mb-1 text-[11px] text-emerald-300/75">During Repair Photo</p>
+                      {duringPhoto ? (
+                        <img src={duringPhoto} alt="During" className="h-28 w-full rounded object-cover" />
                       ) : (
                         <div className="flex h-28 items-center justify-center rounded bg-emerald-950 text-emerald-500">None</div>
                       )}

@@ -24,7 +24,7 @@ export default function GovShell({ title, subtitle, incomingCount = 0, children 
     { to: '/gov/engineers', label: 'Field Engineers', icon: UserCog },
     { to: '/gov/role-approval', label: 'Role Approval', icon: UserCheck },
     { to: '/gov/work-orders', label: 'Repair Verification', icon: Wrench },
-    { to: '/gov/departments', label: 'Departments', icon: Building2 },
+    { to: '/gov/departments', label: 'Jurisdictions', icon: Building2 },
     { to: '/gov/analytics', label: 'Analytics', icon: BarChart3 },
   ];
 

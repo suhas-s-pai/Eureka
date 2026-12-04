@@ -302,7 +302,7 @@ export default function GovDashboard() {
                       <td className="px-4 py-3 text-right">
                         <div className="inline-flex flex-wrap justify-end gap-1.5">
                           <Link
-                            to="/gov/issues"
+                            to={`/gov/issues?issue=${issue.id}`}
                             className="inline-flex items-center gap-1 rounded border border-emerald-700 px-2 py-1 text-[11px] font-medium text-emerald-100 hover:bg-emerald-900"
                           >
                             <Eye className="h-3 w-3" />

@@ -4,14 +4,19 @@ import { v4 as uuidv4 } from 'uuid';
 import { authenticate, OFFICIAL_ROLES, ROLES } from '../middleware/auth.js';
 import { supabaseAdmin } from '../config/supabase.js';
 import { createReportSchema } from '../validators/schemas.js';
-import { sendSuccess, AppError } from '../utils/apiResponse.js';
+import { sendSuccess, sendError, AppError } from '../utils/apiResponse.js';
 import { detectDuplicateMasterIssue } from '../services/duplicateDetectionService.js';
 import { analyzeEvidence } from '../services/aiEvidenceService.js';
 import { assessMasterIssueRisk } from '../services/intelligenceEngine.js';
 import { logAudit } from '../services/auditService.js';
-import { haversineDistanceMeters } from '../utils/geo.js';
+import {
+  suggestResponsibleAuthority,
+  loadRoutingContext,
+  persistRoutingRecord,
+} from '../services/jurisdictionRoutingService.js';
 
 const router = express.Router();
+console.info('[reports] Loaded POST /api/reports router (2-citizen confirmation tracing active)');
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -45,19 +50,16 @@ router.post('/', authenticate, upload.array('images', 5), async (req, res, next)
       throw new AppError('Invalid infrastructure category selected.', 400);
     }
 
-    // 2. Match nearest jurisdiction in Mangalore
-    const { data: jurisdictions } = await supabaseAdmin.from('jurisdictions').select('*');
-    let matchedJurisdiction = null;
-    if (jurisdictions?.length) {
-      let minDist = Infinity;
-      for (const j of jurisdictions) {
-        const d = haversineDistanceMeters(parsed.latitude, parsed.longitude, j.center_lat, j.center_lng);
-        if (d < minDist) {
-          minDist = d;
-          matchedJurisdiction = j;
-        }
-      }
-    }
+    // 2. Auto-suggest jurisdiction, highway ownership and department
+    const routingCtx = await loadRoutingContext(supabaseAdmin);
+    const routing = suggestResponsibleAuthority({
+      latitude: parsed.latitude,
+      longitude: parsed.longitude,
+      category,
+      ...routingCtx,
+    });
+    const matchedJurisdiction = routing.jurisdiction;
+    const routedDepartmentId = routing.department?.id || category.default_department_id;
 
     // 3. Duplicate Detection against existing open Master Issues
     const duplicateMatch = await detectDuplicateMasterIssue({
@@ -70,48 +72,104 @@ router.post('/', authenticate, upload.array('images', 5), async (req, res, next)
 
     let masterIssueId;
     let isNewMasterIssue = false;
+    let currentMasterIssue = duplicateMatch?.masterIssue || null;
 
     if (duplicateMatch) {
       masterIssueId = duplicateMatch.masterIssue.id;
-      await supabaseAdmin
+      const { error: countErr } = await supabaseAdmin
         .from('master_issues')
         .update({
           report_count: (duplicateMatch.masterIssue.report_count || 1) + 1,
           last_reported_at: new Date().toISOString(),
         })
         .eq('id', masterIssueId);
+      if (countErr) {
+        return sendError(
+          res,
+          `Failed to update master issue report count: ${countErr.message || 'Database error'}`,
+          500
+        );
+      }
     } else {
       isNewMasterIssue = true;
       const titlePrefix = parsed.locality || matchedJurisdiction?.name || 'Mangalore';
       const shortTitle = parsed.title?.trim() || `${category.name} — ${titlePrefix}`;
-      const { data: createdIssue, error: issueErr } = await supabaseAdmin
+      const nowIso = new Date().toISOString();
+
+      let { data: createdIssue, error: issueErr } = await supabaseAdmin
         .from('master_issues')
         .insert({
           title: shortTitle,
           description: parsed.description,
           category_id: category.id,
-          department_id: category.default_department_id,
+          department_id: routedDepartmentId,
           jurisdiction_id: matchedJurisdiction?.id || null,
+          highway_corridor_id: routing.highway?.id || null,
+          routing_confidence: routing.confidence,
+          routing_requires_review: routing.requires_review,
+          routing_notes: routing.reasons.join(' '),
           latitude: parsed.latitude,
           longitude: parsed.longitude,
           gps_accuracy_meters: parsed.gps_accuracy_meters ?? null,
           address: parsed.address || null,
           locality: parsed.locality || matchedJurisdiction?.locality_names?.[0] || 'Mangalore',
-          ward: parsed.ward || matchedJurisdiction?.code || null,
-          status: 'under_analysis',
-          verification_status: 'unverified',
+          ward: parsed.ward || matchedJurisdiction?.code || matchedJurisdiction?.ward_number || null,
+          status: 'community_verification',
+          verification_status: 'community_verification',
+          primary_reporter_id: req.profile.id,
+          community_verification_started_at: nowIso,
+          forwarded_to_government_at: null,
           report_count: 1,
           is_demo_data: false,
         })
         .select('*')
         .single();
 
-      if (issueErr) throw issueErr;
+      // Fallback ONLY for missing optional columns (42703), strictly preserving community_verification status
+      if (issueErr && issueErr.code === '42703') {
+        const retry = await supabaseAdmin
+          .from('master_issues')
+          .insert({
+            title: shortTitle,
+            description: parsed.description,
+            category_id: category.id,
+            department_id: routedDepartmentId,
+            jurisdiction_id: matchedJurisdiction?.id || null,
+            latitude: parsed.latitude,
+            longitude: parsed.longitude,
+            address: parsed.address || null,
+            locality: parsed.locality || matchedJurisdiction?.locality_names?.[0] || 'Mangalore',
+            ward: parsed.ward || matchedJurisdiction?.code || matchedJurisdiction?.ward_number || null,
+            status: 'community_verification',
+            verification_status: 'community_verification',
+            report_count: 1,
+            is_demo_data: false,
+          })
+          .select('*')
+          .single();
+        createdIssue = retry.data;
+        issueErr = retry.error;
+      }
+
+      if (issueErr) {
+        if (issueErr.code === '23514' || issueErr.code === '42703') {
+          return sendError(
+            res,
+            'Database schema does not support community_verification status or required confirmation fields. Cannot bypass the two-citizen confirmation rule.',
+            503
+          );
+        }
+        throw issueErr;
+      }
       masterIssueId = createdIssue.id;
+      currentMasterIssue = createdIssue;
     }
 
+    const initialReportStatus =
+      currentMasterIssue?.status === 'community_verification' ? 'community_verification' : 'under_analysis';
+
     // 4. Insert individual report
-    const { data: report, error: reportErr } = await supabaseAdmin
+    let { data: report, error: reportErr } = await supabaseAdmin
       .from('reports')
       .insert({
         reporter_id: req.profile.id,
@@ -132,14 +190,271 @@ router.post('/', authenticate, upload.array('images', 5), async (req, res, next)
         locality: parsed.locality || matchedJurisdiction?.locality_names?.[0] || 'Mangalore',
         ward: parsed.ward || matchedJurisdiction?.code || null,
         master_issue_id: masterIssueId,
-        status: 'under_analysis',
+        status: initialReportStatus,
         is_duplicate_candidate: Boolean(duplicateMatch),
         duplicate_similarity_score: duplicateMatch ? duplicateMatch.similarityScore : null,
       })
       .select('*')
       .single();
 
-    if (reportErr) throw reportErr;
+    if (reportErr && reportErr.code === '42703') {
+      const retryRpt = await supabaseAdmin
+        .from('reports')
+        .insert({
+          reporter_id: req.profile.id,
+          reporter_role: req.profile.role,
+          title: parsed.title?.trim() || null,
+          category_id: category.id,
+          description: parsed.description,
+          severity_observation: parsed.severity_observation,
+          traffic_exposure_note: parsed.traffic_exposure_note || null,
+          is_accident_prone: parsed.is_accident_prone,
+          latitude: parsed.latitude,
+          longitude: parsed.longitude,
+          address: parsed.address || null,
+          locality: parsed.locality || matchedJurisdiction?.locality_names?.[0] || 'Mangalore',
+          ward: parsed.ward || matchedJurisdiction?.code || null,
+          master_issue_id: masterIssueId,
+          status: initialReportStatus,
+          is_duplicate_candidate: Boolean(duplicateMatch),
+          duplicate_similarity_score: duplicateMatch ? duplicateMatch.similarityScore : null,
+        })
+        .select('*')
+        .single();
+      report = retryRpt.data;
+      reportErr = retryRpt.error;
+    }
+
+    if (reportErr) {
+      if (reportErr.code === '23514' || reportErr.code === '42703') {
+        return sendError(
+          res,
+          'Database schema does not support community_verification status or required fields for citizen reports. Cannot bypass the two-citizen confirmation rule.',
+          503
+        );
+      }
+      throw reportErr;
+    }
+
+    // 4b. Evaluate minimum 2 distinct citizen confirmation rule before forwarding to government
+    const { data: issueReportsForThreshold, error: thresholdQueryErr } = await supabaseAdmin
+      .from('reports')
+      .select('id, reporter_id')
+      .eq('master_issue_id', masterIssueId);
+
+    if (thresholdQueryErr) {
+      console.error('[reports][promotion] confirmation query failed:', {
+        masterIssueId,
+        code: thresholdQueryErr.code,
+        message: thresholdQueryErr.message,
+        details: thresholdQueryErr.details,
+        hint: thresholdQueryErr.hint,
+      });
+      return sendError(
+        res,
+        `Failed to evaluate distinct citizen confirmations: ${thresholdQueryErr.message || 'Database query error'}`,
+        500
+      );
+    }
+
+    if (!Array.isArray(issueReportsForThreshold)) {
+      console.error('[reports][promotion] confirmation query returned non-array:', { masterIssueId });
+      return sendError(
+        res,
+        'Failed to evaluate distinct citizen confirmations: unexpected empty query result.',
+        500
+      );
+    }
+
+    const distinctCitizenCount = new Set(
+      issueReportsForThreshold
+        .map((r) => r?.reporter_id)
+        .filter((id) => (typeof id === 'string' ? id.trim().length > 0 : Boolean(id)))
+    ).size;
+
+    console.info('[reports][promotion] confirmation query executed:', {
+      masterIssueId,
+      returnedRowCount: issueReportsForThreshold.length,
+      distinctCitizenCount,
+    });
+
+    if (!isNewMasterIssue) {
+      const { data: freshMaster, error: freshMasterErr } = await supabaseAdmin
+        .from('master_issues')
+        .select('id, status, verification_status, community_verified_at, forwarded_to_government_at')
+        .eq('id', masterIssueId)
+        .single();
+
+      if (freshMasterErr || !freshMaster) {
+        console.error('[reports][promotion] failed to read fresh master_issue:', {
+          masterIssueId,
+          code: freshMasterErr?.code,
+          message: freshMasterErr?.message,
+        });
+        return sendError(
+          res,
+          `Failed to verify master issue state for confirmation promotion: ${freshMasterErr?.message || 'Master issue not found'}`,
+          500
+        );
+      }
+      currentMasterIssue = freshMaster;
+    }
+
+    let forwardedToGovernment =
+      currentMasterIssue?.status !== 'community_verification' &&
+      Boolean(currentMasterIssue?.forwarded_to_government_at || !isNewMasterIssue);
+
+    const shouldPromote =
+      distinctCitizenCount >= 2 && currentMasterIssue?.status === 'community_verification';
+
+    console.info('[reports][promotion] threshold evaluation:', {
+      masterIssueId,
+      currentStatus: currentMasterIssue?.status || null,
+      distinctCitizenCount,
+      shouldPromote,
+      alreadyForwarded: forwardedToGovernment,
+    });
+
+    if (shouldPromote) {
+      const nowIso = new Date().toISOString();
+      let promotedViaRpc = false;
+
+      if (typeof supabaseAdmin.rpc === 'function') {
+        const { data: rpcResult, error: rpcErr } = await supabaseAdmin.rpc(
+          'promote_master_issue_if_confirmed',
+          {
+            p_master_issue_id: masterIssueId,
+            p_promoted_at: nowIso,
+          }
+        );
+
+        const rpcMissing = rpcErr && (rpcErr.code === 'PGRST202' || rpcErr.code === '42883');
+        if (rpcErr && !rpcMissing) {
+          console.error('[reports][promotion] atomic RPC error:', {
+            masterIssueId,
+            code: rpcErr.code,
+            message: rpcErr.message,
+            details: rpcErr.details,
+            hint: rpcErr.hint,
+          });
+          return sendError(
+            res,
+            `Failed to promote confirmed incident to government queue: ${rpcErr.message || 'Database error'}`,
+            500
+          );
+        }
+
+        if (!rpcErr) {
+          const row = Array.isArray(rpcResult) ? rpcResult[0] : rpcResult;
+          if (!row) {
+            return sendError(
+              res,
+              'Failed to promote confirmed incident to government queue: empty promotion result.',
+              500
+            );
+          }
+          promotedViaRpc = true;
+          console.info('[reports][promotion] atomic RPC result:', { masterIssueId, row });
+          if (row.promoted || row.already_forwarded) {
+            report.status = 'under_analysis';
+            forwardedToGovernment = true;
+          }
+        }
+      }
+
+      if (!promotedViaRpc) {
+        const previousState = {
+          status: currentMasterIssue.status,
+          verification_status: currentMasterIssue.verification_status ?? 'community_verification',
+          community_verified_at: currentMasterIssue.community_verified_at ?? null,
+          forwarded_to_government_at: currentMasterIssue.forwarded_to_government_at ?? null,
+        };
+
+        const { data: updatedMasterRows, error: fwdErr } = await supabaseAdmin
+          .from('master_issues')
+          .update({
+            status: 'under_analysis',
+            verification_status: 'unverified',
+            community_verified_at: nowIso,
+            forwarded_to_government_at: nowIso,
+          })
+          .eq('id', masterIssueId)
+          .eq('status', 'community_verification')
+          .select('id, status, verification_status, community_verified_at, forwarded_to_government_at');
+
+        if (fwdErr) {
+          console.error('[reports][promotion] master_issues UPDATE error:', {
+            masterIssueId,
+            code: fwdErr.code,
+            message: fwdErr.message,
+            details: fwdErr.details,
+            hint: fwdErr.hint,
+          });
+          return sendError(
+            res,
+            `Failed to promote master issue to government queue: ${fwdErr.message || 'Database update error'}`,
+            500
+          );
+        }
+
+        if (!Array.isArray(updatedMasterRows) || updatedMasterRows.length === 0 || updatedMasterRows[0].status !== 'under_analysis') {
+          console.error('[reports][promotion] master_issues UPDATE affected 0 rows or did not transition to under_analysis:', {
+            masterIssueId,
+            updatedMasterRows,
+          });
+          return sendError(
+            res,
+            'Failed to confirm master issue promotion in database (no rows transitioned to under_analysis).',
+            500
+          );
+        }
+
+        console.info('[reports][promotion] master_issues UPDATE succeeded:', {
+          masterIssueId,
+          updatedStatus: updatedMasterRows[0].status,
+          forwardedAt: updatedMasterRows[0].forwarded_to_government_at,
+        });
+
+        const { data: updatedReportsRows, error: reportsUpdErr } = await supabaseAdmin
+          .from('reports')
+          .update({ status: 'under_analysis' })
+          .eq('master_issue_id', masterIssueId)
+          .eq('status', 'community_verification')
+          .select('id, status');
+
+        if (reportsUpdErr) {
+          console.error('[reports][promotion] linked reports UPDATE error:', {
+            masterIssueId,
+            code: reportsUpdErr.code,
+            message: reportsUpdErr.message,
+            details: reportsUpdErr.details,
+            hint: reportsUpdErr.hint,
+          });
+          const { error: rollbackErr } = await supabaseAdmin
+            .from('master_issues')
+            .update(previousState)
+            .eq('id', masterIssueId);
+
+          if (rollbackErr) {
+            console.error('[reports][promotion] master_issues rollback error:', rollbackErr);
+          }
+
+          return sendError(
+            res,
+            `Failed to update linked citizen reports during confirmation promotion: ${reportsUpdErr.message || 'Database update error'}`,
+            500
+          );
+        }
+
+        console.info('[reports][promotion] linked reports UPDATE succeeded:', {
+          masterIssueId,
+          updatedReportsCount: Array.isArray(updatedReportsRows) ? updatedReportsRows.length : 0,
+        });
+
+        report.status = 'under_analysis';
+        forwardedToGovernment = true;
+      }
+    }
 
     // 5. Link report to master issue
     await supabaseAdmin.from('issue_reports').insert({
@@ -226,6 +541,16 @@ router.post('/', authenticate, upload.array('images', 5), async (req, res, next)
       related_report_id: report.id,
     });
 
+    const { error: routingPersistError } = await persistRoutingRecord(supabaseAdmin, {
+      suggestion: routing,
+      categoryId: category.id,
+      masterIssueId,
+      reportId: report.id,
+    });
+    if (routingPersistError) {
+      console.warn('[routing] audit row not stored:', routingPersistError.message);
+    }
+
     await logAudit({
       user: req.profile,
       action: isNewMasterIssue ? 'REPORT_AND_ISSUE_CREATED' : 'DUPLICATE_REPORT_CONSOLIDATED',
@@ -240,14 +565,43 @@ router.post('/', authenticate, upload.array('images', 5), async (req, res, next)
       },
     });
 
+    if (forwardedToGovernment) {
+      const { data: finalMasterCheck, error: finalMasterCheckErr } = await supabaseAdmin
+        .from('master_issues')
+        .select('id, status, forwarded_to_government_at')
+        .eq('id', masterIssueId)
+        .single();
+
+      console.info('[reports][promotion] final post-pipeline status check:', {
+        masterIssueId,
+        finalStatus: finalMasterCheck?.status || null,
+        forwardedAt: finalMasterCheck?.forwarded_to_government_at || null,
+        error: finalMasterCheckErr
+          ? { code: finalMasterCheckErr.code, message: finalMasterCheckErr.message }
+          : null,
+      });
+
+      if (finalMasterCheckErr || !finalMasterCheck || finalMasterCheck.status === 'community_verification') {
+        return sendError(
+          res,
+          `Forwarding verification failed: master issue remained in "${finalMasterCheck?.status || 'unknown'}" after downstream steps.`,
+          500
+        );
+      }
+    }
+
     return sendSuccess(
       res,
-      duplicateMatch
-        ? 'Report submitted and consolidated with existing master issue'
-        : 'Report submitted and analyzed successfully',
+      forwardedToGovernment
+        ? duplicateMatch
+          ? 'Report consolidated — 2-citizen confirmation threshold reached and forwarded to government'
+          : 'Report submitted and analyzed successfully'
+        : 'Report submitted — awaiting 2nd distinct citizen confirmation before forwarding to government',
       {
         report,
         master_issue_id: masterIssueId,
+        distinct_citizen_confirmations: distinctCitizenCount,
+        forwarded_to_government: forwardedToGovernment,
         consolidated_into_existing: Boolean(duplicateMatch),
         duplicate_match: duplicateMatch
           ? {
@@ -259,6 +613,7 @@ router.post('/', authenticate, upload.array('images', 5), async (req, res, next)
         media: uploadedMedia,
         evidence_analysis: evidenceRow,
         assessment,
+        routing,
         points_awarded: pointsAwarded,
       },
       201
@@ -300,9 +655,10 @@ router.get('/:id', authenticate, async (req, res, next) => {
         evidence_analysis:evidence_analysis(*)
       `)
       .eq('id', req.params.id)
-      .single();
+      .maybeSingle();
 
-    if (error || !report) throw new AppError('Report not found', 404);
+    if (error) throw error;
+    if (!report) throw new AppError('Report not found', 404);
 
     const isOfficial = OFFICIAL_ROLES.includes(req.profile.role);
     if (report.reporter_id !== req.profile.id && !isOfficial) {
