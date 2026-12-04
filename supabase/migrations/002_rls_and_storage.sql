@@ -15,7 +15,7 @@ RETURNS BOOLEAN AS $$
         WHERE id = auth.uid()
         AND role IN (
             'government_admin', 'department_officer', 'field_inspector',
-            'engineer', 'maintenance_supervisor', 'contractor', 'auditor', 'traffic_police'
+            'engineer', 'maintenance_supervisor', 'contractor', 'auditor'
         )
         AND account_status = 'active'
     );

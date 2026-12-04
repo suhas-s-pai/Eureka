@@ -4,7 +4,6 @@ import { sendError } from '../utils/apiResponse.js';
 
 export const ROLES = {
   CITIZEN: 'citizen',
-  TRAFFIC_POLICE: 'traffic_police',
   GOVERNMENT_ADMIN: 'government_admin',
   DEPARTMENT_OFFICER: 'department_officer',
   FIELD_INSPECTOR: 'field_inspector',
@@ -15,7 +14,6 @@ export const ROLES = {
 };
 
 export const OFFICIAL_ROLES = [
-  ROLES.TRAFFIC_POLICE,
   ROLES.GOVERNMENT_ADMIN,
   ROLES.DEPARTMENT_OFFICER,
   ROLES.FIELD_INSPECTOR,
@@ -27,7 +25,6 @@ export const OFFICIAL_ROLES = [
 
 export const ROLE_PERMISSIONS = {
   citizen: ['report:create', 'report:read_own', 'issue:read_public', 'validation:vote', 'location:follow', 'profile:manage_own'],
-  traffic_police: ['report:create', 'report:create_traffic_hazard', 'issue:read_public', 'evidence:add_supporting', 'validation:vote'],
   government_admin: ['users:manage', 'departments:manage', 'jurisdictions:manage', 'intelligence:configure', 'intelligence:override', 'issues:read_all', 'work_orders:manage', 'budgets:manage', 'audit:read'],
   department_officer: ['issues:read_department', 'intelligence:read', 'intelligence:override', 'work_orders:create', 'work_orders:approve', 'budgets:read'],
   field_inspector: ['inspections:create', 'inspections:read', 'repair:verify', 'issues:read_all'],

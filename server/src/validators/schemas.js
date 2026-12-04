@@ -93,7 +93,6 @@ export const adminCreateUserSchema = z.object({
   phone: z.string().max(20).optional().nullable(),
   role: z.enum([
     'citizen',
-    'traffic_police',
     'government_admin',
     'department_officer',
     'field_inspector',

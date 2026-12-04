@@ -1,0 +1,14 @@
+{
+  "name": "kudla360",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Kudla360 Smart Public Infrastructure Intelligence & Maintenance Platform",
+  "scripts": {
+    "build": "npm install --prefix server && npm install --prefix client --include=dev && npm run build --prefix client",
+    "start": "npm start --prefix server",
+    "test": "npm test --prefix server"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

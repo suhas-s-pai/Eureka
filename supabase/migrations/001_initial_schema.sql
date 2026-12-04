@@ -18,7 +18,6 @@ CREATE TABLE IF NOT EXISTS public.profiles (
     role TEXT NOT NULL DEFAULT 'citizen' CHECK (
         role IN (
             'citizen',
-            'traffic_police',
             'government_admin',
             'department_officer',
             'field_inspector',
@@ -180,7 +179,7 @@ CREATE TABLE IF NOT EXISTS public.master_issues (
 );
 
 -- ============================================================================
--- 7. REPORTS (Individual Citizen & Traffic Police Submissions)
+-- 7. REPORTS (Individual Citizen Submissions)
 -- ============================================================================
 CREATE SEQUENCE IF NOT EXISTS public.report_seq START 5001;
 
@@ -238,7 +237,7 @@ CREATE TABLE IF NOT EXISTS public.issue_reports (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
     master_issue_id UUID NOT NULL REFERENCES public.master_issues(id) ON DELETE CASCADE,
     report_id UUID NOT NULL REFERENCES public.reports(id) ON DELETE CASCADE,
-    link_type TEXT NOT NULL DEFAULT 'primary' CHECK (link_type IN ('primary', 'duplicate', 'supporting', 'traffic_police_evidence')),
+    link_type TEXT NOT NULL DEFAULT 'primary' CHECK (link_type IN ('primary', 'duplicate', 'supporting')),
     similarity_score NUMERIC(5,2) DEFAULT 100.00,
     distance_meters NUMERIC(8,2) DEFAULT 0,
     review_status TEXT NOT NULL DEFAULT 'auto_linked' CHECK (review_status IN ('auto_linked', 'pending_review', 'confirmed', 'separated')),

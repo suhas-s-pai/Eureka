@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
@@ -17,9 +20,18 @@ import operationsRoutes from './routes/operations.js';
 import citizenEngagementRoutes from './routes/citizenEngagement.js';
 import adminAndAnalyticsRoutes from './routes/adminAndAnalytics.js';
 
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const clientDistPath = path.resolve(__dirname, '../../client/dist');
+
 const app = express();
 
-app.use(helmet());
+app.use(
+  helmet({
+    contentSecurityPolicy: false,
+    crossOriginEmbedderPolicy: false,
+  })
+);
 app.use(
   cors({
     origin: env.CLIENT_URL.split(',').map((u) => u.trim()),
@@ -51,6 +63,15 @@ app.use('/api/inspections', inspectionRoutes);
 app.use('/api', operationsRoutes);
 app.use('/api', citizenEngagementRoutes);
 app.use('/api', adminAndAnalyticsRoutes);
+app.use('/api/*', notFoundHandler);
+
+// Serve React production build when present (same-domain Render deployment)
+if (fs.existsSync(path.join(clientDistPath, 'index.html'))) {
+  app.use(express.static(clientDistPath));
+  app.get('*', (_req, res) => {
+    res.sendFile(path.join(clientDistPath, 'index.html'));
+  });
+}
 
 app.use(notFoundHandler);
 app.use(errorHandler);

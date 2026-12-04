@@ -95,8 +95,7 @@ router.post('/', authenticate, upload.array('images', 5), async (req, res, next)
           locality: parsed.locality || matchedJurisdiction?.locality_names?.[0] || 'Mangalore',
           ward: parsed.ward || matchedJurisdiction?.code || null,
           status: 'under_analysis',
-          verification_status:
-            req.profile.role === ROLES.TRAFFIC_POLICE ? 'community_supported' : 'unverified',
+          verification_status: 'unverified',
           report_count: 1,
           is_demo_data: false,
         })
@@ -137,12 +136,7 @@ router.post('/', authenticate, upload.array('images', 5), async (req, res, next)
     await supabaseAdmin.from('issue_reports').insert({
       master_issue_id: masterIssueId,
       report_id: report.id,
-      link_type:
-        req.profile.role === ROLES.TRAFFIC_POLICE
-          ? 'traffic_police_evidence'
-          : duplicateMatch
-          ? duplicateMatch.linkType
-          : 'primary',
+      link_type: duplicateMatch ? duplicateMatch.linkType : 'primary',
       similarity_score: duplicateMatch ? duplicateMatch.similarityScore : 100,
       distance_meters: duplicateMatch ? duplicateMatch.distanceMeters : 0,
       review_status: duplicateMatch ? duplicateMatch.reviewStatus : 'confirmed',

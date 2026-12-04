@@ -4,7 +4,7 @@
 **Location:** Mangalore (Kudla), Karnataka, India  
 **Problem Statement:** Evidence-Based Public-Infrastructure Maintenance
 
-Kudla360 is an AI-assisted, citizen-driven public infrastructure monitoring, explainable maintenance prioritisation, and resource-aware repair management platform. It connects citizens, traffic police, field inspectors, engineers, department officers, maintenance supervisors, contractors, and auditors on a unified platform.
+Kudla360 is an AI-assisted, citizen-driven public infrastructure monitoring, explainable maintenance prioritisation, and resource-aware repair management platform. It connects citizens, field inspectors, engineers, department officers, maintenance supervisors, contractors, and auditors on a unified platform.
 
 ---
 
@@ -15,7 +15,7 @@ Kudla360 is an AI-assisted, citizen-driven public infrastructure monitoring, exp
 
 ## Key Innovations
 1. **AI-Assisted Evidence Analysis Adapter (`server/src/services/aiEvidenceService.js`):** Modular adapter supporting external vision providers when `AI_PROVIDER_API_KEY` is configured, and falling back to a clearly-labelled demonstration mode without fabricating live AI results.
-2. **Duplicate Report Consolidation (`server/src/services/duplicateDetectionService.js`):** Consolidates citizen & traffic police reports in the same category within configurable GPS proximity and description similarity into a single `master_issues` record while preserving all original reports.
+2. **Duplicate Report Consolidation (`server/src/services/duplicateDetectionService.js`):** Consolidates citizen reports in the same category within configurable GPS proximity and description similarity into a single `master_issues` record while preserving all original reports.
 3. **Explainable Infrastructure Intelligence Engine (`server/src/services/intelligenceEngine.js`):**
    - Category-specific weighted risk scoring (0–100) with stored calculation breakdowns and human-readable explanations.
    - **Separates Risk Score from Evidence Confidence** (high risk + low confidence triggers `urgent_verification` rather than rejection).

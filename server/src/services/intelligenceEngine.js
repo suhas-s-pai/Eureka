@@ -68,13 +68,11 @@ export async function assessMasterIssueRisk(masterIssueId) {
     return Math.max(max, val);
   }, 50);
 
-  // 2. Safety exposure (0-100) — category-specific & traffic police input
-  const hasTrafficPolice = reports.some((r) => r.reporter_role === 'traffic_police');
+  // 2. Safety exposure (0-100) — category-specific & hazard flags
   const hasAccidentProne = reports.some((r) => r.is_accident_prone);
   let safetyScore = maxSeverity * 0.7;
   if (EMERGENCY_CATEGORIES.has(slug)) safetyScore += 25;
-  if (hasTrafficPolice) safetyScore += 18;
-  if (hasAccidentProne) safetyScore += 15;
+  if (hasAccidentProne) safetyScore += 18;
   safetyScore = Math.min(100, Math.round(safetyScore));
 
   // 3. Public & traffic exposure (0-100)
@@ -141,7 +139,6 @@ export async function assessMasterIssueRisk(masterIssueId) {
   evidenceConfidence += Math.min(15, confirmCount * 5);
   evidenceConfidence -= Math.min(20, flagCount * 8);
   evidenceConfidence += (avgAiConsistency - 50) * 0.3;
-  if (hasTrafficPolice) evidenceConfidence += 15;
   if (hasFieldVerified) evidenceConfidence += 25;
   evidenceConfidence = Number(Math.max(10, Math.min(100, evidenceConfidence)).toFixed(2));
 
@@ -150,7 +147,7 @@ export async function assessMasterIssueRisk(masterIssueId) {
     Boolean(issue.is_emergency) ||
     (issue.category?.emergency_capable &&
       (EMERGENCY_CATEGORIES.has(slug) || maxSeverity >= 90) &&
-      (maxSeverity >= 85 || hasTrafficPolice));
+      (maxSeverity >= 85 || hasAccidentProne));
 
   // Priority Level & Recommended Action
   let priorityLevel = 'medium';
@@ -177,8 +174,7 @@ export async function assessMasterIssueRisk(masterIssueId) {
   const reasons = [];
   if (isEmergency) reasons.push(`EMERGENCY ESCALATION: ${issue.category?.name} safety-critical hazard`);
   if (breakdown.severity >= 75) reasons.push(`High visible/reported damage severity (${breakdown.severity}/100)`);
-  if (hasTrafficPolice) reasons.push('Corroborated by Traffic Police hazard observation');
-  if (hasAccidentProne) reasons.push('Flagged as accident-prone location');
+  if (hasAccidentProne) reasons.push('Flagged as accident-prone road hazard');
   if ((issue.report_count || 1) > 1) reasons.push(`${issue.report_count} consolidated supporting reports`);
   if (breakdown.context >= 85) reasons.push('Located near sensitive/high-footfall corridor (school, hospital, or arterial junction)');
   if (ageDays >= 3) reasons.push(`Unresolved for ${Math.floor(ageDays)} day(s)`);
