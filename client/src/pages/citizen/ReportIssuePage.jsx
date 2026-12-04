@@ -326,7 +326,7 @@ export default function ReportIssuePage() {
               <div className="flex-1 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <h3 className="text-base font-bold text-white">
-                    Report {result.report.report_code} Submitted
+                    Your report has been submitted successfully! ({result.report.report_code})
                   </h3>
                   {result.assessment && (
                     <PriorityBadge
@@ -338,7 +338,7 @@ export default function ReportIssuePage() {
                 <p className="text-xs text-emerald-100/85">
                   {result.consolidated_into_existing
                     ? `Consolidated into Master Issue ${result.duplicate_match?.issue_code} (${result.duplicate_match?.distance_meters}m away).`
-                    : 'Created a new Master Issue and scored by the KudlaNirmaan Intelligence Engine.'}
+                    : 'Nearby citizens will now verify this issue. Once at least two citizens confirm it, it will be forwarded to the Government Department.'}
                 </p>
                 {result.evidence_analysis && (
                   <div className="flex items-start gap-2 rounded-lg border border-emerald-800/70 bg-[#071c12] p-3 text-xs text-emerald-100">

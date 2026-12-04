@@ -9,11 +9,20 @@ import {
   Gift,
   Bell,
   CheckCircle2,
+  MapPin,
+  RefreshCw,
+  ShieldCheck,
 } from 'lucide-react';
 import CitizenShell from './CitizenShell';
 import api from '../../services/api';
 import { useAuth } from '../../contexts/AuthContext';
 import { StatusBadge } from '../../components/StatusBadge';
+import { useToast } from '../../contexts/ToastContext';
+import {
+  captureCurrentGpsPosition,
+  getCitizenLocationStatus,
+  saveCitizenLocation,
+} from '../../services/locationService';
 
 function getBadgeForPoints(points) {
   if (points >= 500) return 'Kudla Champion';
@@ -25,21 +34,43 @@ function getBadgeForPoints(points) {
 
 export default function CitizenDashboard() {
   const { profile, teamApplication, engineerApplication, approvedTeam } = useAuth();
+  const toast = useToast();
   const [reports, setReports] = useState([]);
   const [notifications, setNotifications] = useState([]);
+  const [locStatus, setLocStatus] = useState(null);
+  const [updatingLoc, setUpdatingLoc] = useState(false);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
     Promise.all([
       api.get('/reports/my').catch(() => ({ data: { data: { reports: [] } } })),
       api.get('/notifications').catch(() => ({ data: { data: { notifications: [] } } })),
+      getCitizenLocationStatus().catch(() => null),
     ])
-      .then(([rptRes, notifRes]) => {
+      .then(([rptRes, notifRes, locRes]) => {
         setReports(rptRes.data.data.reports || []);
         setNotifications(notifRes.data.data.notifications || []);
+        setLocStatus(locRes);
       })
       .finally(() => setLoading(false));
   }, []);
+
+  const handleUpdateLocation = async () => {
+    setUpdatingLoc(true);
+    try {
+      const coords = await captureCurrentGpsPosition();
+      if (coords.accuracy_meters > 200) {
+        toast.info(`GPS accuracy is ±${coords.accuracy_meters}m. You can retry outdoors for better precision.`);
+      }
+      const saved = await saveCitizenLocation(coords);
+      setLocStatus(saved);
+      toast.success('Your GPS location has been updated.');
+    } catch (err) {
+      toast.error(err.message || 'Could not update your location.');
+    } finally {
+      setUpdatingLoc(false);
+    }
+  };
 
   const firstName = profile?.full_name?.split(' ')[0] || 'Citizen';
   const points = profile?.contribution_points || 0;
@@ -78,6 +109,63 @@ export default function CitizenDashboard() {
           </div>
         )}
 
+        {/* GPS Location Management Card */}
+        <div className="card flex flex-wrap items-center justify-between gap-4 border-emerald-800/70 p-4 sm:p-5">
+          <div className="flex items-start gap-3">
+            <div
+              className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl ${
+                locStatus?.is_fresh
+                  ? 'bg-emerald-500/15 text-emerald-400'
+                  : 'bg-amber-500/15 text-amber-400'
+              }`}
+            >
+              <MapPin className="h-5 w-5" />
+            </div>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-sm font-bold text-white">
+                  {locStatus?.is_fresh
+                    ? 'Location Enabled'
+                    : locStatus?.is_available
+                    ? 'Location Update Needed'
+                    : 'Enable Location Access'}
+                </h3>
+                <span
+                  className={`rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase ${
+                    locStatus?.is_fresh
+                      ? 'bg-emerald-900/80 text-emerald-300'
+                      : 'bg-amber-900/70 text-amber-200'
+                  }`}
+                >
+                  {locStatus?.is_fresh ? 'Active (24h)' : locStatus?.is_available ? 'Expired' : 'Unavailable'}
+                </span>
+              </div>
+              <p className="mt-1 text-xs text-emerald-200/80">
+                {locStatus?.is_fresh
+                  ? `Last updated: ${new Date(locStatus.location.captured_at).toLocaleString()} • Accuracy ±${Math.round(locStatus.location.accuracy_meters || 0)}m`
+                  : locStatus?.is_available
+                  ? 'Your location needs updating to receive nearby issue verification requests.'
+                  : 'Allow KudlaNirmaan to use your location to identify infrastructure issues near you and send relevant community verification requests.'}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <Link to="/citizen/community-verification" className="btn-secondary py-2 text-xs">
+              <ShieldCheck className="h-3.5 w-3.5" /> Community Verification
+            </Link>
+            <button
+              type="button"
+              disabled={updatingLoc}
+              onClick={handleUpdateLocation}
+              className="btn-primary py-2 text-xs"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${updatingLoc ? 'animate-spin' : ''}`} />
+              {locStatus?.is_available ? 'Update My Location' : 'Enable Location'}
+            </button>
+          </div>
+        </div>
+
         {engineerApplication && (
           <div
             className={`card flex flex-wrap items-center justify-between gap-3 p-4 text-xs ${
@@ -101,6 +189,63 @@ export default function CitizenDashboard() {
             </Link>
           </div>
         )}
+
+        {/* GPS Location Management Card */}
+        <div className="card flex flex-wrap items-center justify-between gap-4 border-emerald-800/70 p-4 sm:p-5">
+          <div className="flex items-start gap-3">
+            <div
+              className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl ${
+                locStatus?.is_fresh
+                  ? 'bg-emerald-500/15 text-emerald-400'
+                  : 'bg-amber-500/15 text-amber-400'
+              }`}
+            >
+              <MapPin className="h-5 w-5" />
+            </div>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-sm font-bold text-white">
+                  {locStatus?.is_fresh
+                    ? 'Location Enabled'
+                    : locStatus?.is_available
+                    ? 'Location Update Needed'
+                    : 'Enable Location Access'}
+                </h3>
+                <span
+                  className={`rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase ${
+                    locStatus?.is_fresh
+                      ? 'bg-emerald-900/80 text-emerald-300'
+                      : 'bg-amber-900/70 text-amber-200'
+                  }`}
+                >
+                  {locStatus?.is_fresh ? 'Active (24h)' : locStatus?.is_available ? 'Expired' : 'Unavailable'}
+                </span>
+              </div>
+              <p className="mt-1 text-xs text-emerald-200/80">
+                {locStatus?.is_fresh
+                  ? `Last updated: ${new Date(locStatus.location.captured_at).toLocaleString()} • Accuracy ±${Math.round(locStatus.location.accuracy_meters || 0)}m`
+                  : locStatus?.is_available
+                  ? 'Your location needs updating to receive nearby issue verification requests.'
+                  : 'Allow KudlaNirmaan to use your location to identify infrastructure issues near you and send relevant community verification requests.'}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <Link to="/citizen/community-verification" className="btn-secondary py-2 text-xs">
+              <ShieldCheck className="h-3.5 w-3.5" /> Community Verification
+            </Link>
+            <button
+              type="button"
+              disabled={updatingLoc}
+              onClick={handleUpdateLocation}
+              className="btn-primary py-2 text-xs"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${updatingLoc ? 'animate-spin' : ''}`} />
+              {locStatus?.is_available ? 'Update My Location' : 'Enable Location'}
+            </button>
+          </div>
+        </div>
 
         {/* Coastal Welcome Banner + 2 Action Cards matching Reference Image 1 */}
         <div className="relative overflow-hidden rounded-2xl border border-emerald-800/70 p-6 shadow-xl">

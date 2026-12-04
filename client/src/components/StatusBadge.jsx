@@ -8,6 +8,7 @@ const PRIORITY_STYLES = {
 
 const STATUS_STYLES = {
   report_submitted: 'bg-stone-100 text-stone-700 border-stone-300',
+  community_verification: 'bg-teal-100 text-teal-900 border-teal-300',
   under_analysis: 'bg-sky-100 text-sky-800 border-sky-200',
   awaiting_verification: 'bg-amber-100 text-amber-800 border-amber-200',
   verified: 'bg-forest-100 text-forest-800 border-forest-200',

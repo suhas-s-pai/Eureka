@@ -15,6 +15,7 @@ import MyReportsPage from './pages/citizen/MyReportsPage';
 import NearbyIssuesPage from './pages/citizen/NearbyIssuesPage';
 import CitizenHelpPage from './pages/citizen/CitizenHelpPage';
 import RoleRequestPage from './pages/citizen/RoleRequestPage';
+import CommunityVerificationPage from './pages/citizen/CommunityVerificationPage';
 import {
   FollowedLocationsPage,
   RewardsPage,
@@ -83,6 +84,14 @@ export default function App() {
               element={
                 <ProtectedRoute allowedRoles={['citizen']}>
                   <MyReportsPage />
+                </ProtectedRoute>
+              }
+            />
+            <Route
+              path="/citizen/community-verification"
+              element={
+                <ProtectedRoute allowedRoles={['citizen']}>
+                  <CommunityVerificationPage />
                 </ProtectedRoute>
               }
             />

@@ -1,15 +1,62 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
-import { Menu, X, LogOut, Bell, Building2 } from 'lucide-react';
+import { Menu, X, LogOut, Bell, Building2, CheckCircle2 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
 import { useToast } from '../contexts/ToastContext';
+import api from '../services/api';
 
 export default function PortalLayout({ title, subtitle, navItems = [], badgeCounts = {}, children }) {
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [notifOpen, setNotifOpen] = useState(false);
+  const [notifications, setNotifications] = useState([]);
+  const notifRef = useRef(null);
   const { profile, signOut } = useAuth();
   const location = useLocation();
   const navigate = useNavigate();
   const toast = useToast();
+
+  useEffect(() => {
+    if (!profile?.id) return undefined;
+    let active = true;
+    const fetchNotifs = () => {
+      api
+        .get('/notifications')
+        .then((res) => {
+          if (active) setNotifications(res.data.data.notifications || []);
+        })
+        .catch(() => {});
+    };
+    fetchNotifs();
+    const timer = setInterval(fetchNotifs, 30000);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [profile?.id]);
+
+  useEffect(() => {
+    const onDocClick = (e) => {
+      if (notifRef.current && !notifRef.current.contains(e.target)) {
+        setNotifOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onDocClick);
+    return () => document.removeEventListener('mousedown', onDocClick);
+  }, []);
+
+  const unreadCount = notifications.filter((n) => !n.is_read).length;
+
+  const handleNotificationClick = async (n) => {
+    if (!n.is_read) {
+      setNotifications((prev) => prev.map((x) => (x.id === n.id ? { ...x, is_read: true } : x)));
+      api.patch(`/notifications/${n.id}/read`).catch(() => {});
+    }
+    setNotifOpen(false);
+    const target =
+      n.metadata?.action_url ||
+      (n.type === 'community_verification_request' ? '/citizen/community-verification' : null);
+    if (target) navigate(target);
+  };
 
   const handleLogout = async () => {
     await signOut();
@@ -124,8 +171,60 @@ export default function PortalLayout({ title, subtitle, navItems = [], badgeCoun
           </div>
 
           <div className="flex shrink-0 items-center gap-3">
-            <div className="relative rounded-full border border-emerald-800/80 bg-emerald-950/70 p-2 text-emerald-200">
-              <Bell className="h-4 w-4" />
+            <div ref={notifRef} className="relative">
+              <button
+                type="button"
+                onClick={() => setNotifOpen((v) => !v)}
+                aria-label="Notifications"
+                className="relative rounded-full border border-emerald-800/80 bg-emerald-950/70 p-2 text-emerald-200 transition-colors hover:bg-emerald-900 hover:text-white"
+              >
+                <Bell className="h-4 w-4" />
+                {unreadCount > 0 && (
+                  <span className="absolute -right-1 -top-1 flex h-4 min-w-[1rem] items-center justify-center rounded-full bg-emerald-400 px-1 font-mono text-[10px] font-bold text-forest-950">
+                    {unreadCount > 9 ? '9+' : unreadCount}
+                  </span>
+                )}
+              </button>
+
+              {notifOpen && (
+                <div className="absolute right-0 z-50 mt-2 w-80 max-w-[calc(100vw-2rem)] overflow-hidden rounded-xl border border-emerald-800 bg-[#071e13] shadow-2xl">
+                  <div className="flex items-center justify-between border-b border-emerald-900/70 px-4 py-2.5">
+                    <span className="text-xs font-bold text-white">Notifications</span>
+                    <span className="text-[11px] text-emerald-300/80">{unreadCount} unread</span>
+                  </div>
+                  <div className="max-h-80 divide-y divide-emerald-900/60 overflow-y-auto">
+                    {notifications.length === 0 ? (
+                      <p className="p-4 text-center text-xs text-emerald-200/70">No notifications yet.</p>
+                    ) : (
+                      notifications.slice(0, 12).map((n) => (
+                        <button
+                          key={n.id}
+                          type="button"
+                          onClick={() => handleNotificationClick(n)}
+                          className={`block w-full px-4 py-3 text-left transition-colors hover:bg-emerald-900/40 ${
+                            n.is_read ? 'opacity-75' : 'bg-emerald-950/50'
+                          }`}
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <p className="flex items-center gap-1.5 text-xs font-semibold text-emerald-300">
+                              {!n.is_read ? (
+                                <span className="h-2 w-2 shrink-0 rounded-full bg-emerald-400" />
+                              ) : (
+                                <CheckCircle2 className="h-3 w-3 shrink-0 text-emerald-500/70" />
+                              )}
+                              {n.title}
+                            </p>
+                            <span className="shrink-0 text-[10px] text-emerald-300/60">
+                              {new Date(n.created_at).toLocaleDateString()}
+                            </span>
+                          </div>
+                          <p className="mt-1 text-[11px] leading-snug text-emerald-100/85">{n.message}</p>
+                        </button>
+                      ))
+                    )}
+                  </div>
+                </div>
+              )}
             </div>
             <div className="flex items-center gap-2.5 rounded-full border border-emerald-800/80 bg-emerald-950/80 py-1 pl-1.5 pr-3">
               <div className="flex h-7 w-7 items-center justify-center rounded-full bg-emerald-500 text-xs font-bold text-forest-950">

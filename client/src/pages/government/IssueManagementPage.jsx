@@ -77,8 +77,8 @@ export default function IssueManagementPage() {
             value={statusFilter}
             onChange={(e) => setStatusFilter(e.target.value)}
           >
-            <option value="">All Statuses</option>
-            <option value="under_analysis">Under Analysis</option>
+            <option value="">All Verified/Incoming Statuses</option>
+            <option value="under_analysis">Community Verified / Under Analysis</option>
             <option value="awaiting_verification">Awaiting Verification</option>
             <option value="verified">Verified</option>
             <option value="prioritised">Prioritised</option>
@@ -87,6 +87,7 @@ export default function IssueManagementPage() {
             <option value="awaiting_repair_verification">Awaiting Repair Verification</option>
             <option value="resolved">Resolved</option>
             <option value="reopened">Reopened</option>
+            <option value="community_verification">Pending Community Verification</option>
           </select>
         </div>
 

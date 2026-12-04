@@ -9,6 +9,7 @@ import { detectDuplicateMasterIssue } from '../services/duplicateDetectionServic
 import { analyzeEvidence } from '../services/aiEvidenceService.js';
 import { assessMasterIssueRisk } from '../services/intelligenceEngine.js';
 import { logAudit } from '../services/auditService.js';
+import { findAndNotifyNearbyCitizens } from '../services/communityVerificationService.js';
 import { haversineDistanceMeters } from '../utils/geo.js';
 
 const router = express.Router();
@@ -69,7 +70,9 @@ router.post('/', authenticate, upload.array('images', 5), async (req, res, next)
     });
 
     let masterIssueId;
+    let createdMasterIssue = null;
     let isNewMasterIssue = false;
+    const nowIso = new Date().toISOString();
 
     if (duplicateMatch) {
       masterIssueId = duplicateMatch.masterIssue.id;
@@ -77,7 +80,7 @@ router.post('/', authenticate, upload.array('images', 5), async (req, res, next)
         .from('master_issues')
         .update({
           report_count: (duplicateMatch.masterIssue.report_count || 1) + 1,
-          last_reported_at: new Date().toISOString(),
+          last_reported_at: nowIso,
         })
         .eq('id', masterIssueId);
     } else {
@@ -92,14 +95,18 @@ router.post('/', authenticate, upload.array('images', 5), async (req, res, next)
           category_id: category.id,
           department_id: category.default_department_id,
           jurisdiction_id: matchedJurisdiction?.id || null,
+          primary_reporter_id: req.profile.id,
           latitude: parsed.latitude,
           longitude: parsed.longitude,
           gps_accuracy_meters: parsed.gps_accuracy_meters ?? null,
           address: parsed.address || null,
           locality: parsed.locality || matchedJurisdiction?.locality_names?.[0] || 'Mangalore',
           ward: parsed.ward || matchedJurisdiction?.code || null,
-          status: 'under_analysis',
-          verification_status: 'unverified',
+          status: 'community_verification',
+          verification_status: 'community_verification',
+          community_approval_count: 0,
+          community_rejection_count: 0,
+          community_verification_started_at: nowIso,
           report_count: 1,
           is_demo_data: false,
         })
@@ -108,6 +115,7 @@ router.post('/', authenticate, upload.array('images', 5), async (req, res, next)
 
       if (issueErr) throw issueErr;
       masterIssueId = createdIssue.id;
+      createdMasterIssue = createdIssue;
     }
 
     // 4. Insert individual report
@@ -125,14 +133,15 @@ router.post('/', authenticate, upload.array('images', 5), async (req, res, next)
         latitude: parsed.latitude,
         longitude: parsed.longitude,
         gps_accuracy_meters: parsed.gps_accuracy_meters ?? null,
-        location_captured_at: parsed.location_captured_at || new Date().toISOString(),
+        location_captured_at: parsed.location_captured_at || nowIso,
         location_permission_status: parsed.location_permission_status || 'granted',
         evidence_capture_method: parsed.evidence_capture_method || 'live_camera',
         address: parsed.address || null,
         locality: parsed.locality || matchedJurisdiction?.locality_names?.[0] || 'Mangalore',
         ward: parsed.ward || matchedJurisdiction?.code || null,
         master_issue_id: masterIssueId,
-        status: 'under_analysis',
+        status: isNewMasterIssue ? 'community_verification' : 'under_analysis',
+        community_verification_started_at: isNewMasterIssue ? nowIso : null,
         is_duplicate_candidate: Boolean(duplicateMatch),
         duplicate_similarity_score: duplicateMatch ? duplicateMatch.similarityScore : null,
       })
@@ -214,16 +223,30 @@ router.post('/', authenticate, upload.array('images', 5), async (req, res, next)
     // 9. Reward points are NOT awarded on submission — only after Government approval of completed work.
     const pointsAwarded = 0;
 
-    // 10. Create user notification & audit log
+    // 10. Identify nearby citizens within 1 km & send verification requests (for new issues)
+    let nearbyVerification = { notifiedCount: 0 };
+    if (isNewMasterIssue && createdMasterIssue) {
+      nearbyVerification = await findAndNotifyNearbyCitizens({
+        masterIssue: createdMasterIssue,
+        report,
+        categoryName: category.name,
+        reporterId: req.profile.id,
+      });
+    }
+
+    // 11. Create reporter notification & audit log
     await supabaseAdmin.from('notifications').insert({
       user_id: req.profile.id,
       title: `Report ${report.report_code} Received`,
       message: duplicateMatch
         ? `Your report was consolidated into existing Master Issue ${duplicateMatch.masterIssue.issue_code} to strengthen evidence.`
-        : `Your report created a new Master Issue and has been scored by the Kudla360 Intelligence Engine.`,
-      type: assessment?.is_emergency ? 'emergency' : 'info',
+        : `Nearby citizens will now verify this issue. Once at least two citizens confirm it, it will be forwarded to the Government Department.`,
+      type: assessment?.is_emergency ? 'emergency' : 'verification',
       related_issue_id: masterIssueId,
       related_report_id: report.id,
+      metadata: {
+        action_url: '/citizen/my-reports',
+      },
     });
 
     await logAudit({
@@ -260,6 +283,10 @@ router.post('/', authenticate, upload.array('images', 5), async (req, res, next)
         evidence_analysis: evidenceRow,
         assessment,
         points_awarded: pointsAwarded,
+        community_verification: {
+          status: isNewMasterIssue ? 'community_verification' : 'consolidated',
+          nearby_notified_count: nearbyVerification.notifiedCount,
+        },
       },
       201
     );

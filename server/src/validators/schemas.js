@@ -116,3 +116,15 @@ export const adminCreateUserSchema = z.object({
   department_id: z.string().uuid().optional().nullable(),
   locality: z.string().max(120).optional().nullable(),
 });
+
+export const citizenLocationSchema = z.object({
+  latitude: z.coerce.number().min(-90).max(90),
+  longitude: z.coerce.number().min(-180).max(180),
+  accuracy_meters: z.coerce.number().min(0).max(50000).optional().nullable(),
+  captured_at: z.string().optional().nullable(),
+  permission_status: z.enum(['granted', 'denied', 'prompt', 'unavailable']).optional().default('granted'),
+});
+
+export const communityVoteSchema = z.object({
+  decision: z.enum(['APPROVE', 'REJECT']),
+});

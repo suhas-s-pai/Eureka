@@ -1,0 +1,224 @@
+import { supabaseAdmin } from '../config/supabase.js';
+import { haversineDistanceMeters } from '../utils/geo.js';
+
+export const COMMUNITY_VERIFICATION_RADIUS_METERS = 1000;
+export const LOCATION_FRESHNESS_HOURS = 24;
+export const REQUIRED_COMMUNITY_APPROVALS = 2;
+
+/**
+ * Checks whether a captured GPS timestamp is still within the freshness window.
+ */
+export function isLocationFresh(capturedAt, now = new Date(), maxAgeHours = LOCATION_FRESHNESS_HOURS) {
+  if (!capturedAt) return false;
+  const capturedMs = new Date(capturedAt).getTime();
+  if (Number.isNaN(capturedMs)) return false;
+  const ageMs = now.getTime() - capturedMs;
+  return ageMs >= 0 && ageMs <= maxAgeHours * 60 * 60 * 1000;
+}
+
+/**
+ * Pure eligibility check for unit testing and fallback filtering.
+ */
+export function isCitizenEligibleForVerification({
+  profile,
+  location,
+  issueLat,
+  issueLng,
+  reporterId,
+  existingRequestUserIds = new Set(),
+  radiusMeters = COMMUNITY_VERIFICATION_RADIUS_METERS,
+  now = new Date(),
+}) {
+  if (!profile || profile.role !== 'citizen' || profile.account_status !== 'active') {
+    return { eligible: false, reason: 'inactive_or_non_citizen' };
+  }
+  if (reporterId && profile.id === reporterId) {
+    return { eligible: false, reason: 'original_reporter' };
+  }
+  if (existingRequestUserIds.has(profile.id)) {
+    return { eligible: false, reason: 'duplicate_request' };
+  }
+  if (!location || location.permission_status !== 'granted') {
+    return { eligible: false, reason: 'location_unavailable' };
+  }
+  if (!isLocationFresh(location.captured_at, now)) {
+    return { eligible: false, reason: 'location_expired' };
+  }
+  const distanceMeters = haversineDistanceMeters(issueLat, issueLng, location.latitude, location.longitude);
+  if (Number.isNaN(distanceMeters) || distanceMeters > radiusMeters) {
+    return { eligible: false, reason: 'outside_radius', distanceMeters };
+  }
+  return { eligible: true, distanceMeters };
+}
+
+/**
+ * Finds eligible active citizens within 1,000m using PostGIS RPC (with bounding-box + Haversine fallback)
+ * and creates deduplicated verification requests & in-app notifications.
+ */
+export async function findAndNotifyNearbyCitizens({
+  masterIssue,
+  report,
+  categoryName,
+  reporterId,
+}) {
+  if (!supabaseAdmin || !masterIssue) return { notifiedCount: 0 };
+
+  let eligibleCitizens = [];
+
+  const { data: rpcRows, error: rpcErr } = await supabaseAdmin.rpc('find_nearby_eligible_citizens', {
+    p_lat: masterIssue.latitude,
+    p_lng: masterIssue.longitude,
+    p_radius_meters: COMMUNITY_VERIFICATION_RADIUS_METERS,
+    p_reporter_id: reporterId,
+    p_max_age_hours: LOCATION_FRESHNESS_HOURS,
+  });
+
+  if (!rpcErr && Array.isArray(rpcRows)) {
+    eligibleCitizens = rpcRows;
+  } else {
+    // Bounding-box + Haversine fallback (~1km is ~0.011 degrees)
+    const latDelta = 0.012;
+    const lngDelta = 0.015;
+    const cutoffIso = new Date(Date.now() - LOCATION_FRESHNESS_HOURS * 60 * 60 * 1000).toISOString();
+
+    const { data: candidates } = await supabaseAdmin
+      .from('citizen_locations')
+      .select('user_id, latitude, longitude, captured_at, permission_status, profile:profiles!inner(id, role, account_status)')
+      .gte('latitude', masterIssue.latitude - latDelta)
+      .lte('latitude', masterIssue.latitude + latDelta)
+      .gte('longitude', masterIssue.longitude - lngDelta)
+      .lte('longitude', masterIssue.longitude + lngDelta)
+      .eq('permission_status', 'granted')
+      .gte('captured_at', cutoffIso);
+
+    for (const row of candidates || []) {
+      const check = isCitizenEligibleForVerification({
+        profile: row.profile,
+        location: row,
+        issueLat: masterIssue.latitude,
+        issueLng: masterIssue.longitude,
+        reporterId,
+      });
+      if (check.eligible) {
+        eligibleCitizens.push({
+          user_id: row.user_id,
+          distance_meters: check.distanceMeters,
+          captured_at: row.captured_at,
+        });
+      }
+    }
+  }
+
+  if (!eligibleCitizens.length) {
+    return { notifiedCount: 0 };
+  }
+
+  // Deduplicate against any existing requests for this master issue
+  const { data: existingReqs } = await supabaseAdmin
+    .from('community_verification_requests')
+    .select('citizen_user_id')
+    .eq('master_issue_id', masterIssue.id);
+
+  const alreadyRequested = new Set((existingReqs || []).map((r) => r.citizen_user_id));
+  const freshTargets = eligibleCitizens.filter(
+    (c) => c.user_id && c.user_id !== reporterId && !alreadyRequested.has(c.user_id)
+  );
+
+  if (!freshTargets.length) {
+    return { notifiedCount: 0 };
+  }
+
+  const requestRows = freshTargets.map((c) => ({
+    master_issue_id: masterIssue.id,
+    report_id: report.id,
+    citizen_user_id: c.user_id,
+    distance_meters: Math.round(Number(c.distance_meters || 0)),
+    status: 'pending',
+  }));
+
+  await supabaseAdmin
+    .from('community_verification_requests')
+    .upsert(requestRows, { onConflict: 'master_issue_id,citizen_user_id', ignoreDuplicates: true });
+
+  const localityLabel = masterIssue.locality || 'your area';
+  const issueLabel = (categoryName || masterIssue.title || 'infrastructure issue').toLowerCase();
+
+  const notificationRows = freshTargets.map((c) => ({
+    user_id: c.user_id,
+    title: 'Nearby Infrastructure Issue',
+    message: `A ${issueLabel} has been reported near ${localityLabel}. Help verify whether this issue exists in your area.`,
+    type: 'community_verification_request',
+    related_issue_id: masterIssue.id,
+    related_report_id: report.id,
+    metadata: {
+      distance_meters: Math.round(Number(c.distance_meters || 0)),
+      locality: localityLabel,
+      action_url: '/citizen/community-verification',
+    },
+  }));
+
+  // Insert one-by-one or upsert safely; partial unique index prevents duplicates
+  for (const n of notificationRows) {
+    const { error: nErr } = await supabaseAdmin.from('notifications').insert(n);
+    if (nErr && nErr.code !== '23505') {
+      console.warn('[CommunityVerification] Notification insert warning:', nErr.message);
+    }
+  }
+
+  return { notifiedCount: freshTargets.length };
+}
+
+/**
+ * Notifies the original reporter and active Government officials once
+ * a report reaches 2 community approvals and is forwarded to Government.
+ */
+export async function notifyGovernmentAndReporterOnForwarding({ masterIssueId }) {
+  if (!supabaseAdmin || !masterIssueId) return;
+
+  const { data: issue } = await supabaseAdmin
+    .from('master_issues')
+    .select('id, issue_code, title, locality, primary_reporter_id')
+    .eq('id', masterIssueId)
+    .single();
+
+  if (!issue) return;
+
+  // 1. Notify original reporter (without exposing voter identities or coordinates)
+  if (issue.primary_reporter_id) {
+    await supabaseAdmin.from('notifications').insert({
+      user_id: issue.primary_reporter_id,
+      title: `Report ${issue.issue_code} Community Verified`,
+      message: 'Your infrastructure report has been verified by nearby citizens and forwarded to the Government Department.',
+      type: 'community_verified',
+      related_issue_id: issue.id,
+      metadata: {
+        issue_code: issue.issue_code,
+        action_url: '/citizen/my-reports',
+      },
+    });
+  }
+
+  // 2. Notify active Government Admins & Department Officers (deduplicated by partial unique index)
+  const { data: govOfficials } = await supabaseAdmin
+    .from('profiles')
+    .select('id')
+    .in('role', ['government_admin', 'department_officer'])
+    .eq('account_status', 'active');
+
+  for (const official of govOfficials || []) {
+    const { error: gErr } = await supabaseAdmin.from('notifications').insert({
+      user_id: official.id,
+      title: `Community Verified Report: ${issue.issue_code}`,
+      message: `${issue.title} (${issue.locality || 'Mangalore'}) received 2+ citizen confirmations and is ready for Government review.`,
+      type: 'government_forwarded',
+      related_issue_id: issue.id,
+      metadata: {
+        issue_code: issue.issue_code,
+        action_url: '/gov',
+      },
+    });
+    if (gErr && gErr.code !== '23505') {
+      console.warn('[CommunityVerification] Gov notification warning:', gErr.message);
+    }
+  }
+}

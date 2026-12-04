@@ -18,6 +18,8 @@ router.get('/', requireSupabase, optionalAuth, async (req, res, next) => {
       status,
       priority_level,
       verification_status,
+      community_verified,
+      include_pending_community,
       search,
       sort_by = 'risk_score',
       sort_dir = 'desc',
@@ -56,9 +58,17 @@ router.get('/', requireSupabase, optionalAuth, async (req, res, next) => {
     if (category_id) query = query.eq('category_id', category_id);
     if (department_id) query = query.eq('department_id', department_id);
     if (jurisdiction_id) query = query.eq('jurisdiction_id', jurisdiction_id);
-    if (status) query = query.eq('status', status);
+    if (status) {
+      query = query.eq('status', status);
+    } else if (include_pending_community !== 'true') {
+      // Exclude unverified community-verification reports from normal verified/incoming queues
+      query = query.neq('status', 'community_verification');
+    }
     if (priority_level) query = query.eq('priority_level', priority_level);
     if (verification_status) query = query.eq('verification_status', verification_status);
+    if (community_verified === 'true') {
+      query = query.eq('verification_status', 'community_verified');
+    }
     if (search) {
       query = query.or(
         `issue_code.ilike.%${search}%,title.ilike.%${search}%,locality.ilike.%${search}%,address.ilike.%${search}%`
@@ -79,9 +89,16 @@ router.get('/', requireSupabase, optionalAuth, async (req, res, next) => {
       if (category_id) retryQuery = retryQuery.eq('category_id', category_id);
       if (department_id) retryQuery = retryQuery.eq('department_id', department_id);
       if (jurisdiction_id) retryQuery = retryQuery.eq('jurisdiction_id', jurisdiction_id);
-      if (status) retryQuery = retryQuery.eq('status', status);
+      if (status) {
+        retryQuery = retryQuery.eq('status', status);
+      } else if (include_pending_community !== 'true') {
+        retryQuery = retryQuery.neq('status', 'community_verification');
+      }
       if (priority_level) retryQuery = retryQuery.eq('priority_level', priority_level);
       if (verification_status) retryQuery = retryQuery.eq('verification_status', verification_status);
+      if (community_verified === 'true') {
+        retryQuery = retryQuery.eq('verification_status', 'community_verified');
+      }
       if (search) {
         retryQuery = retryQuery.or(
           `issue_code.ilike.%${search}%,title.ilike.%${search}%,locality.ilike.%${search}%,address.ilike.%${search}%`

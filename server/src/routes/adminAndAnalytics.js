@@ -300,11 +300,13 @@ router.get('/analytics/overview', authenticate, authorize(...OFFICIAL_ROLES), as
       : 0;
 
     const summary = {
-      total_master_issues: issueList.length,
+      total_master_issues: issueList.filter((i) => i.status !== 'community_verification').length,
       total_reports: (reports || []).length,
+      pending_community_verification: issueList.filter((i) => i.status === 'community_verification').length,
+      community_verified_issues: issueList.filter((i) => i.verification_status === 'community_verified').length,
       verified_issues: issueList.filter((i) => i.verification_status === 'field_verified').length,
       unverified_issues: issueList.filter((i) => i.verification_status === 'unverified').length,
-      urgent_issues: issueList.filter((i) => i.is_emergency || i.priority_level === 'critical').length,
+      urgent_issues: issueList.filter((i) => i.status !== 'community_verification' && (i.is_emergency || i.priority_level === 'critical')).length,
       awaiting_inspection: issueList.filter((i) =>
         ['under_analysis', 'awaiting_verification'].includes(i.status)
       ).length,

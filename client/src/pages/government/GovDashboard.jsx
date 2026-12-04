@@ -70,6 +70,7 @@ export default function GovDashboard() {
   const categoryDist = analytics?.category_distribution || [];
 
   const filteredIssues = issues.filter((i) => {
+    if (activeTab === 'community_verified') return i.verification_status === 'community_verified';
     if (activeTab === 'assigned') return ['work_order_created', 'assigned', 'in_progress'].includes(i.status);
     if (activeTab === 'verification') return ['awaiting_verification', 'awaiting_repair_verification'].includes(i.status);
     if (activeTab === 'completed') return i.status === 'resolved';
@@ -235,6 +236,10 @@ export default function GovDashboard() {
           <div className="flex flex-wrap items-center gap-2 border-b border-emerald-800/60 bg-[#082014] px-4 py-3">
             {[
               { id: 'recent', label: `Recent Reports (${issues.length})` },
+              {
+                id: 'community_verified',
+                label: `Community Verified Reports (${issues.filter((i) => i.verification_status === 'community_verified').length})`,
+              },
               { id: 'assigned', label: 'Assigned Work' },
               { id: 'verification', label: 'Verification (Field)' },
               { id: 'completed', label: 'Completed' },
@@ -286,6 +291,11 @@ export default function GovDashboard() {
                             <p className="truncate font-semibold text-white">{issue.title}</p>
                             <p className="text-[11px] text-emerald-200/70">
                               {issue.locality || 'Mangalore'} • Risk {issue.risk_score}/100
+                              {issue.verification_status === 'community_verified' && (
+                                <span className="ml-1.5 text-emerald-400">
+                                  • Community Verified ({issue.community_approval_count || 0}✓ / {issue.community_rejection_count || 0}✗)
+                                </span>
+                              )}
                             </p>
                           </div>
                         </div>
