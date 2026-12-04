@@ -18,23 +18,19 @@ export default function PortalLayout({ title, subtitle, navItems = [], badgeCoun
   const navigate = useNavigate();
   const toast = useToast();
 
+  const fetchNotifs = () => {
+    if (!profile?.id) return;
+    api
+      .get('/notifications')
+      .then((res) => setNotifications(res.data.data.notifications || []))
+      .catch(() => {});
+  };
+
   useEffect(() => {
     if (!profile?.id) return undefined;
-    let active = true;
-    const fetchNotifs = () => {
-      api
-        .get('/notifications')
-        .then((res) => {
-          if (active) setNotifications(res.data.data.notifications || []);
-        })
-        .catch(() => {});
-    };
     fetchNotifs();
     const timer = setInterval(fetchNotifs, 30000);
-    return () => {
-      active = false;
-      clearInterval(timer);
-    };
+    return () => clearInterval(timer);
   }, [profile?.id]);
 
   useEffect(() => {
@@ -57,7 +53,9 @@ export default function PortalLayout({ title, subtitle, navItems = [], badgeCoun
     setNotifOpen(false);
     const target =
       n.metadata?.action_url ||
-      (n.type === 'community_verification_request' ? '/citizen/community-verification' : null);
+      (n.type === 'community_verification_request' || n.metadata?.kind === 'community_verification_request'
+        ? `/citizen/community-verification${n.related_issue_id ? `?issue=${n.related_issue_id}` : ''}`
+        : null);
     if (target) navigate(target);
   };
 
@@ -209,7 +207,11 @@ export default function PortalLayout({ title, subtitle, navItems = [], badgeCoun
             <div ref={notifRef} className="relative">
               <button
                 type="button"
-                onClick={() => setNotifOpen((v) => !v)}
+                onClick={() => {
+                  const next = !notifOpen;
+                  setNotifOpen(next);
+                  if (next) fetchNotifs();
+                }}
                 aria-label="Notifications"
                 className="relative rounded-full border border-emerald-800/80 bg-emerald-950/70 p-2 text-emerald-200 transition-colors hover:bg-emerald-900 hover:text-white"
               >

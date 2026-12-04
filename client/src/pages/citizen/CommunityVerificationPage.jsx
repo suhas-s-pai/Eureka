@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import {
   CheckCircle2,
   XCircle,
@@ -22,6 +23,8 @@ import {
 
 export default function CommunityVerificationPage() {
   const toast = useToast();
+  const [searchParams] = useSearchParams();
+  const highlightedIssueId = searchParams.get('issue');
   const [requests, setRequests] = useState([]);
   const [locStatus, setLocStatus] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -149,10 +152,17 @@ export default function CommunityVerificationPage() {
               const approvals = issue?.community_approval_count ?? 0;
               const rejections = issue?.community_rejection_count ?? 0;
 
+              const isHighlighted = highlightedIssueId && reqItem.master_issue_id === highlightedIssueId;
+
               return (
                 <div
                   key={reqItem.id}
-                  className="card flex flex-col justify-between overflow-hidden border-emerald-800/70 bg-[#071c12]"
+                  id={`cv-card-${reqItem.master_issue_id}`}
+                  className={`card flex flex-col justify-between overflow-hidden bg-[#071c12] ${
+                    isHighlighted
+                      ? 'border-emerald-400 ring-2 ring-emerald-400/70'
+                      : 'border-emerald-800/70'
+                  }`}
                 >
                   <div>
                     {photo ? (

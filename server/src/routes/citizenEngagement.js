@@ -1,22 +1,34 @@
 import express from 'express';
 import { authenticate } from '../middleware/auth.js';
-import { supabaseAdmin } from '../config/supabase.js';
+import { supabaseAdmin, createUserClient } from '../config/supabase.js';
 import { followedLocationSchema } from '../validators/schemas.js';
 import { sendSuccess, AppError } from '../utils/apiResponse.js';
 
 const router = express.Router();
 
+async function withNotificationsDb(req, fn) {
+  let db = req.dbClient || supabaseAdmin;
+  let result = await fn(db);
+  if (result.error && result.error.code === '42501' && req.accessToken) {
+    db = createUserClient(req.accessToken);
+    result = await fn(db);
+  }
+  return result;
+}
+
 // Notifications
 router.get('/notifications', authenticate, async (req, res, next) => {
   try {
-    const { data, error } = await supabaseAdmin
-      .from('notifications')
-      .select('*')
-      .eq('user_id', req.profile.id)
-      .order('created_at', { ascending: false })
-      .limit(50);
+    const { data, error } = await withNotificationsDb(req, (db) =>
+      db
+        .from('notifications')
+        .select('*')
+        .eq('user_id', req.profile.id)
+        .order('created_at', { ascending: false })
+        .limit(50)
+    );
     if (error) throw error;
-    return sendSuccess(res, 'Notifications retrieved', { notifications: data });
+    return sendSuccess(res, 'Notifications retrieved', { notifications: data || [] });
   } catch (err) {
     return next(err);
   }
@@ -24,13 +36,15 @@ router.get('/notifications', authenticate, async (req, res, next) => {
 
 router.patch('/notifications/:id/read', authenticate, async (req, res, next) => {
   try {
-    const { data, error } = await supabaseAdmin
-      .from('notifications')
-      .update({ is_read: true })
-      .eq('id', req.params.id)
-      .eq('user_id', req.profile.id)
-      .select('*')
-      .single();
+    const { data, error } = await withNotificationsDb(req, (db) =>
+      db
+        .from('notifications')
+        .update({ is_read: true })
+        .eq('id', req.params.id)
+        .eq('user_id', req.profile.id)
+        .select('*')
+        .single()
+    );
     if (error || !data) throw new AppError('Notification not found', 404);
     return sendSuccess(res, 'Notification marked as read', { notification: data });
   } catch (err) {
@@ -40,13 +54,15 @@ router.patch('/notifications/:id/read', authenticate, async (req, res, next) => 
 
 router.delete('/notifications/:id', authenticate, async (req, res, next) => {
   try {
-    const { data, error } = await supabaseAdmin
-      .from('notifications')
-      .delete()
-      .eq('id', req.params.id)
-      .eq('user_id', req.profile.id)
-      .select('id')
-      .maybeSingle();
+    const { data, error } = await withNotificationsDb(req, (db) =>
+      db
+        .from('notifications')
+        .delete()
+        .eq('id', req.params.id)
+        .eq('user_id', req.profile.id)
+        .select('id')
+        .maybeSingle()
+    );
     if (error) throw error;
     if (!data) throw new AppError('Notification not found', 404);
     return sendSuccess(res, 'Notification deleted', { deleted_id: data.id });
@@ -57,11 +73,13 @@ router.delete('/notifications/:id', authenticate, async (req, res, next) => {
 
 router.delete('/notifications', authenticate, async (req, res, next) => {
   try {
-    const { data, error } = await supabaseAdmin
-      .from('notifications')
-      .delete()
-      .eq('user_id', req.profile.id)
-      .select('id');
+    const { data, error } = await withNotificationsDb(req, (db) =>
+      db
+        .from('notifications')
+        .delete()
+        .eq('user_id', req.profile.id)
+        .select('id')
+    );
     if (error) throw error;
     return sendSuccess(res, 'All notifications cleared', {
       deleted_count: (data || []).length,

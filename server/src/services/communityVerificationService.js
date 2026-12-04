@@ -181,25 +181,43 @@ export async function findAndNotifyNearbyCitizens({
   }
 
   const localityLabel = masterIssue.locality || 'your area';
-  const issueLabel = (categoryName || masterIssue.title || 'infrastructure issue').toLowerCase();
 
-  const notificationRows = freshTargets.map((c) => ({
-    user_id: c.user_id,
-    title: 'Nearby Infrastructure Issue',
-    message: `A ${issueLabel} has been reported near ${localityLabel}. Help verify whether this issue exists in your area.`,
-    type: 'community_verification_request',
-    related_issue_id: masterIssue.id,
-    related_report_id: report.id,
-    metadata: {
-      distance_meters: Math.round(Number(c.distance_meters || 0)),
-      locality: localityLabel,
-      action_url: '/citizen/community-verification',
-    },
-  }));
+  // Check existing notifications for this issue to prevent duplicates regardless of type fallback
+  const { data: existingNotifs } = await supabaseAdmin
+    .from('notifications')
+    .select('user_id')
+    .eq('related_issue_id', masterIssue.id)
+    .in('type', ['community_verification_request', 'verification']);
+
+  const alreadyNotifiedUsers = new Set((existingNotifs || []).map((n) => n.user_id));
+
+  const notificationRows = freshTargets
+    .filter((c) => !alreadyNotifiedUsers.has(c.user_id))
+    .map((c) => ({
+      user_id: c.user_id,
+      title: 'Community Verification Required',
+      message: 'A nearby citizen has reported an infrastructure issue. Please review and verify it.',
+      type: 'community_verification_request',
+      related_issue_id: masterIssue.id,
+      related_report_id: report.id,
+      metadata: {
+        kind: 'community_verification_request',
+        master_issue_id: masterIssue.id,
+        report_id: report.id,
+        distance_meters: Math.round(Number(c.distance_meters || 0)),
+        locality: localityLabel,
+        action_url: `/citizen/community-verification?issue=${masterIssue.id}`,
+      },
+    }));
 
   let notificationsCreated = 0;
   for (const n of notificationRows) {
-    const { error: nErr } = await supabaseAdmin.from('notifications').insert(n);
+    let { error: nErr } = await supabaseAdmin.from('notifications').insert(n);
+    if (nErr && nErr.code === '23514') {
+      // Fallback if notifications_type_check hasn't been updated to include 'community_verification_request'
+      const retry = await supabaseAdmin.from('notifications').insert({ ...n, type: 'verification' });
+      nErr = retry.error;
+    }
     if (!nErr) {
       notificationsCreated += 1;
     } else if (nErr.code !== '23505') {
@@ -243,17 +261,22 @@ export async function notifyGovernmentAndReporterOnForwarding({ masterIssueId })
 
   // 1. Notify original reporter (without exposing voter identities or coordinates)
   if (issue.primary_reporter_id) {
-    await supabaseAdmin.from('notifications').insert({
+    const reporterNotif = {
       user_id: issue.primary_reporter_id,
       title: `Report ${issue.issue_code} Community Verified`,
       message: 'Your infrastructure report has been verified by nearby citizens and forwarded to the Government Department.',
       type: 'community_verified',
       related_issue_id: issue.id,
       metadata: {
+        kind: 'community_verified',
         issue_code: issue.issue_code,
         action_url: '/citizen/my-reports',
       },
-    });
+    };
+    const { error: rErr } = await supabaseAdmin.from('notifications').insert(reporterNotif);
+    if (rErr && rErr.code === '23514') {
+      await supabaseAdmin.from('notifications').insert({ ...reporterNotif, type: 'verification' });
+    }
   }
 
   // 2. Notify active Government Admins & Department Officers (deduplicated by partial unique index)
@@ -264,17 +287,23 @@ export async function notifyGovernmentAndReporterOnForwarding({ masterIssueId })
     .eq('account_status', 'active');
 
   for (const official of govOfficials || []) {
-    const { error: gErr } = await supabaseAdmin.from('notifications').insert({
+    const govNotif = {
       user_id: official.id,
       title: `Community Verified Report: ${issue.issue_code}`,
       message: `${issue.title} (${issue.locality || 'Mangalore'}) received 2+ citizen confirmations and is ready for Government review.`,
       type: 'government_forwarded',
       related_issue_id: issue.id,
       metadata: {
+        kind: 'government_forwarded',
         issue_code: issue.issue_code,
         action_url: '/gov',
       },
-    });
+    };
+    let { error: gErr } = await supabaseAdmin.from('notifications').insert(govNotif);
+    if (gErr && gErr.code === '23514') {
+      const retry = await supabaseAdmin.from('notifications').insert({ ...govNotif, type: 'verification' });
+      gErr = retry.error;
+    }
     if (gErr && gErr.code !== '23505') {
       console.warn('[CommunityVerification] Gov notification warning:', gErr.message);
     }
