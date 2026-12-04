@@ -18,6 +18,15 @@ import api from '../../services/api';
 import { useToast } from '../../contexts/ToastContext';
 import { PriorityBadge } from '../../components/StatusBadge';
 
+const ISSUE_TYPE_OPTIONS = [
+  { label: 'Road and Pothole Repair', slug: 'roads-potholes' },
+  { label: 'Drainage and Sewerage', slug: 'drainage-blockages' },
+  { label: 'Streetlight and Electrical Maintenance', slug: 'streetlight-failures' },
+  { label: 'Water Pipeline Maintenance', slug: 'water-pipeline-leakage' },
+  { label: 'Waste Management', slug: 'garbage-overflow' },
+  { label: 'General Infrastructure Maintenance', slug: 'other-infrastructure' },
+];
+
 export default function ReportIssuePage() {
   const toast = useToast();
   const [categories, setCategories] = useState([]);
@@ -266,7 +275,8 @@ export default function ReportIssuePage() {
     setSubmitting(true);
     try {
       const selectedCat = categories.find((c) => c.id === values.category_id);
-      const derivedTitle = `${selectedCat?.name || 'Infrastructure Issue'} — ${geocodedLocality || 'Mangalore'}`;
+      const matchedOpt = ISSUE_TYPE_OPTIONS.find((o) => o.slug === selectedCat?.slug);
+      const derivedTitle = `${matchedOpt?.label || selectedCat?.name || 'Infrastructure Issue'} — ${geocodedLocality || 'Mangalore'}`;
 
       const formData = new FormData();
       formData.append('title', derivedTitle);
@@ -526,11 +536,14 @@ export default function ReportIssuePage() {
               {...register('category_id', { required: 'Please select an infrastructure issue type' })}
             >
               <option value="">Select infrastructure issue type...</option>
-              {categories.map((cat) => (
-                <option key={cat.id} value={cat.id}>
-                  {cat.name}
-                </option>
-              ))}
+              {ISSUE_TYPE_OPTIONS.map((opt) => {
+                const matched = categories.find((c) => c.slug === opt.slug);
+                return (
+                  <option key={opt.slug} value={matched?.id || ''} disabled={!matched}>
+                    {opt.label}
+                  </option>
+                );
+              })}
             </select>
             {errors.category_id && <p className="mt-1 text-xs text-red-400">{errors.category_id.message}</p>}
           </div>
