@@ -1,0 +1,73 @@
+import express from 'express';
+import { authenticate, ROLE_PERMISSIONS } from '../middleware/auth.js';
+import { supabaseAdmin } from '../config/supabase.js';
+import { sendSuccess } from '../utils/apiResponse.js';
+import { logAudit } from '../services/auditService.js';
+
+const router = express.Router();
+
+// Get authenticated user's profile and permissions
+router.get('/me', authenticate, async (req, res) => {
+  return sendSuccess(res, 'Authenticated profile retrieved', {
+    profile: req.profile,
+    permissions: ROLE_PERMISSIONS[req.profile.role] || [],
+  });
+});
+
+// Get role-permission matrix
+router.get('/permissions', (req, res) => {
+  return sendSuccess(res, 'Role-permission matrix', { roles: ROLE_PERMISSIONS });
+});
+
+// Update own profile (non-role fields only)
+router.patch('/profile', authenticate, async (req, res, next) => {
+  try {
+    const { full_name, phone, locality, ward, notification_prefs } = req.body;
+    const updates = {};
+    if (full_name !== undefined) updates.full_name = String(full_name).trim();
+    if (phone !== undefined) updates.phone = phone ? String(phone).trim() : null;
+    if (locality !== undefined) updates.locality = locality ? String(locality).trim() : null;
+    if (ward !== undefined) updates.ward = ward ? String(ward).trim() : null;
+    if (notification_prefs !== undefined) updates.notification_prefs = notification_prefs;
+
+    const { data, error } = await supabaseAdmin
+      .from('profiles')
+      .update(updates)
+      .eq('id', req.profile.id)
+      .select('*')
+      .single();
+
+    if (error) throw error;
+    return sendSuccess(res, 'Profile updated successfully', { profile: data });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+// Request account deletion (marks account for admin review)
+router.post('/request-deletion', authenticate, async (req, res, next) => {
+  try {
+    const { data, error } = await supabaseAdmin
+      .from('profiles')
+      .update({ account_status: 'deletion_requested' })
+      .eq('id', req.profile.id)
+      .select('id, email, account_status')
+      .single();
+
+    if (error) throw error;
+
+    await logAudit({
+      user: req.profile,
+      action: 'ACCOUNT_DELETION_REQUESTED',
+      entityType: 'profile',
+      entityId: req.profile.id,
+      reason: req.body?.reason || 'User requested account deletion',
+    });
+
+    return sendSuccess(res, 'Account deletion request submitted', { profile: data });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+export default router;

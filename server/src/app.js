@@ -1,0 +1,58 @@
+import express from 'express';
+import cors from 'cors';
+import helmet from 'helmet';
+import morgan from 'morgan';
+import rateLimit from 'express-rate-limit';
+import { env } from './config/env.js';
+import { errorHandler, notFoundHandler } from './middleware/errorHandler.js';
+
+import healthRoutes from './routes/health.js';
+import authRoutes from './routes/auth.js';
+import referenceRoutes from './routes/reference.js';
+import reportRoutes from './routes/reports.js';
+import issueRoutes from './routes/issues.js';
+import intelligenceRoutes from './routes/intelligence.js';
+import inspectionRoutes from './routes/inspections.js';
+import operationsRoutes from './routes/operations.js';
+import citizenEngagementRoutes from './routes/citizenEngagement.js';
+import adminAndAnalyticsRoutes from './routes/adminAndAnalytics.js';
+
+const app = express();
+
+app.use(helmet());
+app.use(
+  cors({
+    origin: env.CLIENT_URL.split(',').map((u) => u.trim()),
+    credentials: true,
+  })
+);
+app.use(express.json({ limit: '2mb' }));
+app.use(express.urlencoded({ extended: true }));
+app.use(morgan(env.NODE_ENV === 'production' ? 'combined' : 'dev'));
+
+const apiLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 300,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { success: false, message: 'Too many requests, please try again later.' },
+});
+
+app.use('/api', apiLimiter);
+
+// API Routes
+app.use('/api/health', healthRoutes);
+app.use('/api/auth', authRoutes);
+app.use('/api/reference', referenceRoutes);
+app.use('/api/reports', reportRoutes);
+app.use('/api/issues', issueRoutes);
+app.use('/api/intelligence', intelligenceRoutes);
+app.use('/api/inspections', inspectionRoutes);
+app.use('/api', operationsRoutes);
+app.use('/api', citizenEngagementRoutes);
+app.use('/api', adminAndAnalyticsRoutes);
+
+app.use(notFoundHandler);
+app.use(errorHandler);
+
+export default app;

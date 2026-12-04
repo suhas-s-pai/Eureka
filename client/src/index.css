@@ -1,0 +1,51 @@
+@import 'leaflet/dist/leaflet.css';
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html,
+  body {
+    max-width: 100%;
+    overflow-x: hidden;
+  }
+
+  body {
+    background-color: #fafaf7;
+    color: #1c2420;
+    font-family: 'Inter', system-ui, -apple-system, sans-serif;
+  }
+
+  img {
+    max-width: 100%;
+    height: auto;
+  }
+}
+
+.leaflet-container {
+  font-family: 'Inter', system-ui, -apple-system, sans-serif;
+  z-index: 1;
+}
+
+@layer components {
+  .btn-primary {
+    @apply inline-flex items-center justify-center gap-2 rounded-lg bg-forest-800 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-forest-900 focus:outline-none focus:ring-2 focus:ring-forest-600 focus:ring-offset-1 disabled:cursor-not-allowed disabled:opacity-50;
+  }
+
+  .btn-secondary {
+    @apply inline-flex items-center justify-center gap-2 rounded-lg border border-stone-300 bg-white px-4 py-2 text-sm font-medium text-charcoal transition-colors hover:bg-stone-50 focus:outline-none focus:ring-2 focus:ring-forest-600 focus:ring-offset-1 disabled:cursor-not-allowed disabled:opacity-50;
+  }
+
+  .btn-danger {
+    @apply inline-flex items-center justify-center gap-2 rounded-lg bg-red-700 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-red-800 focus:outline-none focus:ring-2 focus:ring-red-600 focus:ring-offset-1 disabled:cursor-not-allowed disabled:opacity-50;
+  }
+
+  .card {
+    @apply rounded-xl border border-stone-200/90 bg-white shadow-sm;
+  }
+
+  .input-field {
+    @apply w-full rounded-lg border border-stone-300 bg-white px-3 py-2 text-sm text-charcoal placeholder-stone-400 transition-colors focus:border-forest-700 focus:outline-none focus:ring-1 focus:ring-forest-700;
+  }
+}
