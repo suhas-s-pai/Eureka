@@ -23,9 +23,31 @@ import {
   notifyRoleUsers,
   notifyTeamMembers,
   userBelongsToTeam,
+  validateWorkOrderTransition,
   ACTIVE_WORK_ORDER_STATUSES,
   ACTIVE_REPAIR_REQUEST_STATUSES,
 } from '../services/workflowGuards.js';
+
+function isSchemaMismatch(err) {
+  return ['42P01', 'PGRST205', 'PGRST200', '42703', 'PGRST204', '23514'].includes(err?.code);
+}
+
+async function assertTeamEligibleForWorkOrder(teamId) {
+  if (!teamId) return null;
+  const { data: team, error } = await supabaseAdmin
+    .from('maintenance_teams')
+    .select('*')
+    .eq('id', teamId)
+    .single();
+  if (error || !team) throw new AppError('Assigned maintenance team not found.', 404);
+  if (team.is_suspended || team.status === 'on_leave') {
+    throw new AppError(`Cannot assign work order: team "${team.name}" is suspended or unavailable.`, 400);
+  }
+  if (team.approval_status && team.approval_status !== 'approved') {
+    throw new AppError(`Cannot assign work order: team "${team.name}" is not approved (${team.approval_status}).`, 400);
+  }
+  return team;
+}
 
 const router = express.Router();
 
@@ -679,22 +701,30 @@ router.post(
 // ============================================================================
 router.get('/work-orders', authenticate, authorize(...OFFICIAL_ROLES), async (req, res, next) => {
   try {
-    const { data, error } = await supabaseAdmin
+    const { status, department_id, jurisdiction_id, team_id, category_id, due_before, search } = req.query;
+
+    let query = supabaseAdmin
       .from('work_orders')
       .select(`
         *,
         master_issue:master_issues(
-          id, issue_code, title, description, locality, address, latitude, longitude, risk_score, priority_level, is_emergency,
+          id, issue_code, title, description, locality, address, latitude, longitude, risk_score, priority_level, is_emergency, status, jurisdiction_id, category_id,
           category:issue_categories(id, name, slug),
+          jurisdiction:jurisdictions(id, name, code, authority_name),
           media:report_media(id, public_url, media_type)
         ),
         department:departments(id, name, code),
-        assignments:work_order_assignments(*, team:maintenance_teams(id, name, base_locality)),
+        assignments:work_order_assignments(*, team:maintenance_teams(id, name, base_locality, contact_phone)),
         progress:work_progress(*),
         verifications:repair_verifications(*)
       `)
       .order('created_at', { ascending: false });
 
+    if (status) query = query.eq('status', status);
+    if (department_id) query = query.eq('department_id', department_id);
+    if (due_before) query = query.lte('target_completion_date', due_before);
+
+    const { data, error } = await query;
     if (error) throw error;
 
     let workOrders = data || [];
@@ -714,7 +744,38 @@ router.get('/work-orders', authenticate, authorize(...OFFICIAL_ROLES), async (re
       );
     }
 
-    return sendSuccess(res, 'Work orders retrieved', { work_orders: workOrders });
+    if (jurisdiction_id) {
+      workOrders = workOrders.filter((wo) => wo.master_issue?.jurisdiction_id === jurisdiction_id);
+    }
+    if (category_id) {
+      workOrders = workOrders.filter((wo) => wo.master_issue?.category_id === category_id);
+    }
+    if (team_id) {
+      workOrders = workOrders.filter((wo) => (wo.assignments || []).some((a) => a.team_id === team_id));
+    }
+    if (search && String(search).trim()) {
+      const q = String(search).trim().toLowerCase();
+      workOrders = workOrders.filter(
+        (wo) =>
+          String(wo.work_order_code || '').toLowerCase().includes(q) ||
+          String(wo.master_issue?.issue_code || '').toLowerCase().includes(q) ||
+          String(wo.title || '').toLowerCase().includes(q)
+      );
+    }
+
+    const enriched = workOrders.map((wo) => {
+      const latestVer = [...(wo.verifications || [])].sort(
+        (a, b) => new Date(b.verified_at) - new Date(a.verified_at)
+      )[0];
+      return {
+        ...wo,
+        rejection_reason:
+          wo.rejection_reason ||
+          (latestVer?.verification_status === 'rejected_reopen' ? latestVer.observations : null),
+      };
+    });
+
+    return sendSuccess(res, 'Work orders retrieved', { work_orders: enriched });
   } catch (err) {
     return next(err);
   }
@@ -736,6 +797,10 @@ router.post(
 
       if (!issue) throw new AppError('Master issue not found', 404);
 
+      if (req.body.team_id) {
+        await assertTeamEligibleForWorkOrder(req.body.team_id);
+      }
+
       const dupResult = await checkAndHandleActiveAssignments({
         db: supabaseAdmin,
         masterIssueId: parsed.master_issue_id,
@@ -750,7 +815,14 @@ router.post(
         .eq('department_id', deptId)
         .maybeSingle();
 
-      const { data: wo, error } = await supabaseAdmin
+      const isDraft = Boolean(req.body.draft);
+      const initialWoStatus = isDraft
+        ? 'awaiting_approval'
+        : req.body.team_id
+        ? 'assigned'
+        : 'work_order_created';
+
+      let { data: wo, error } = await supabaseAdmin
         .from('work_orders')
         .insert({
           master_issue_id: parsed.master_issue_id,
@@ -758,19 +830,42 @@ router.post(
           budget_id: budget?.id || null,
           assignment_mode: req.body.assignment_mode || 'standard',
           created_by: req.profile.id,
-          approved_by: req.profile.id,
+          approved_by: isDraft ? null : req.profile.id,
           title: parsed.title,
           work_description: parsed.work_description,
           instructions: req.body.instructions || null,
           required_equipment: req.body.required_equipment || null,
           estimated_cost: parsed.estimated_cost,
           approved_budget: parsed.approved_budget ?? parsed.estimated_cost,
-          status: req.body.team_id ? 'assigned' : 'work_order_created',
+          status: initialWoStatus,
           start_date: parsed.start_date || new Date().toISOString().slice(0, 10),
           target_completion_date: parsed.target_completion_date || null,
         })
         .select('*')
         .single();
+
+      if (error && error.code === '42703') {
+        const retry = await supabaseAdmin
+          .from('work_orders')
+          .insert({
+            master_issue_id: parsed.master_issue_id,
+            department_id: deptId,
+            budget_id: budget?.id || null,
+            created_by: req.profile.id,
+            approved_by: isDraft ? null : req.profile.id,
+            title: parsed.title,
+            work_description: parsed.work_description,
+            estimated_cost: parsed.estimated_cost,
+            approved_budget: parsed.approved_budget ?? parsed.estimated_cost,
+            status: initialWoStatus,
+            start_date: parsed.start_date || new Date().toISOString().slice(0, 10),
+            target_completion_date: parsed.target_completion_date || null,
+          })
+          .select('*')
+          .single();
+        wo = retry.data;
+        error = retry.error;
+      }
 
       if (error) throw error;
 
@@ -784,29 +879,32 @@ router.post(
           notes: req.body.instructions || null,
         });
 
-        await notifyTeamMembers(supabaseAdmin, req.body.team_id, {
-          title: `New Work Order Assigned: ${wo.work_order_code}`,
-          message: `${wo.title} (${issue.issue_code}) has been assigned to your team.`,
-          type: 'repair',
-          relatedIssueId: parsed.master_issue_id,
-        });
+        if (!isDraft) {
+          await notifyTeamMembers(supabaseAdmin, req.body.team_id, {
+            title: `New Work Order Assigned: ${wo.work_order_code}`,
+            message: `${wo.title} (${issue.issue_code}) has been assigned to your team.`,
+            type: 'repair',
+            relatedIssueId: parsed.master_issue_id,
+          });
+        }
       }
 
-      const nextStatus = req.body.team_id ? 'assigned' : 'work_order_created';
+      const nextIssueStatus = isDraft ? 'awaiting_approval' : initialWoStatus;
       await supabaseAdmin
         .from('master_issues')
-        .update({ status: nextStatus })
+        .update({ status: nextIssueStatus })
         .eq('id', parsed.master_issue_id);
-      await syncLinkedReportsStatus(supabaseAdmin, parsed.master_issue_id, { status: nextStatus });
+      await syncLinkedReportsStatus(supabaseAdmin, parsed.master_issue_id, { status: nextIssueStatus });
 
       await logAudit({
         user: req.profile,
-        action: 'WORK_ORDER_CREATED',
+        action: isDraft ? 'WORK_ORDER_DRAFT_CREATED' : 'WORK_ORDER_CREATED',
         entityType: 'work_order',
         entityId: wo.id,
         relatedIssueId: parsed.master_issue_id,
         newValue: {
           work_order_code: wo.work_order_code,
+          status: wo.status,
           estimated_cost: wo.estimated_cost,
           team_id: req.body.team_id || null,
           superseded: dupResult.conflicts,
@@ -814,7 +912,91 @@ router.post(
         reason: req.body.reassignment_reason || null,
       });
 
-      return sendSuccess(res, 'Work order created successfully', { work_order: wo }, 201);
+      return sendSuccess(
+        res,
+        isDraft ? 'Draft work order created (awaiting approval)' : 'Work order created successfully',
+        { work_order: wo },
+        201
+      );
+    } catch (err) {
+      return next(err);
+    }
+  }
+);
+
+router.patch(
+  '/work-orders/:id/status',
+  authenticate,
+  authorize(ROLES.GOVERNMENT_ADMIN, ROLES.DEPARTMENT_OFFICER, ROLES.MAINTENANCE_SUPERVISOR),
+  async (req, res, next) => {
+    try {
+      const { status, reason } = req.body;
+      const { data: wo, error: fetchErr } = await supabaseAdmin
+        .from('work_orders')
+        .select('*, assignments:work_order_assignments(team_id)')
+        .eq('id', req.params.id)
+        .single();
+      if (fetchErr || !wo) throw new AppError('Work order not found', 404);
+
+      // Map UI lifecycle terms cleanly to DB-valid statuses
+      const targetMap = {
+        draft: 'awaiting_approval',
+        approved: wo.assignments?.length ? 'assigned' : 'work_order_created',
+        issued: 'assigned',
+        closed: 'resolved',
+      };
+      const nextStatus = targetMap[status] || status;
+
+      validateWorkOrderTransition(wo.status, nextStatus);
+
+      if (nextStatus === 'cancelled' && (!reason || String(reason).trim().length < 5)) {
+        throw new AppError('A cancellation reason (minimum 5 characters) is required.', 400);
+      }
+
+      const updates = {
+        status: nextStatus,
+        ...(nextStatus === 'work_order_created' || nextStatus === 'assigned'
+          ? { approved_by: wo.approved_by || req.profile.id }
+          : {}),
+      };
+
+      const { data: updated, error } = await supabaseAdmin
+        .from('work_orders')
+        .update(updates)
+        .eq('id', wo.id)
+        .select('*')
+        .single();
+      if (error) throw error;
+
+      if (['assigned', 'work_order_created', 'in_progress', 'resolved', 'reopened'].includes(nextStatus)) {
+        await supabaseAdmin
+          .from('master_issues')
+          .update({ status: nextStatus })
+          .eq('id', wo.master_issue_id);
+        await syncLinkedReportsStatus(supabaseAdmin, wo.master_issue_id, { status: nextStatus });
+      }
+
+      if (nextStatus === 'assigned' && wo.assignments?.[0]?.team_id) {
+        await notifyTeamMembers(supabaseAdmin, wo.assignments[0].team_id, {
+          title: `Work Order Issued: ${wo.work_order_code}`,
+          message: `Work order "${wo.title}" has been approved and issued to your team.`,
+          type: 'repair',
+          relatedIssueId: wo.master_issue_id,
+        });
+      }
+
+      await logAudit({
+        user: req.profile,
+        action: `WORK_ORDER_STATUS_${nextStatus.toUpperCase()}`,
+        entityType: 'work_order',
+        entityId: wo.id,
+        relatedIssueId: wo.master_issue_id,
+        previousValue: { status: wo.status },
+        newValue: { status: nextStatus },
+        reason: reason || null,
+      });
+
+      return sendSuccess(res, `Work order updated to ${nextStatus}`, { work_order: updated });
     } catch (err) {
       return next(err);
     }
@@ -828,6 +1010,9 @@ router.post(
   async (req, res, next) => {
     try {
       const parsed = assignWorkOrderSchema.parse(req.body);
+      if (parsed.team_id) {
+        await assertTeamEligibleForWorkOrder(parsed.team_id);
+      }
       const { data: wo } = await supabaseAdmin
         .from('work_orders')
         .select('*')
@@ -905,7 +1090,7 @@ router.post(
       const { data: wo } = await supabaseAdmin.from('work_orders').select('*').eq('id', req.params.id).single();
       if (!wo) throw new AppError('Work order not found', 404);
 
-      const { data: updated, error } = await supabaseAdmin
+      let { data: updated, error } = await supabaseAdmin
         .from('work_orders')
         .update({
           status: 'in_progress',
@@ -914,6 +1099,17 @@ router.post(
         .eq('id', wo.id)
         .select('*')
         .single();
+
+      if (error && isSchemaMismatch(error)) {
+        const retry = await supabaseAdmin
+          .from('work_orders')
+          .update({ status: 'in_progress' })
+          .eq('id', wo.id)
+          .select('*')
+          .single();
+        updated = retry.data;
+        error = retry.error;
+      }
 
       if (error) throw error;
 
@@ -1014,15 +1210,27 @@ router.post(
       if (error) throw error;
 
       // Never allow workers to mark issue as resolved themselves
-      await supabaseAdmin
+      const woCompPayload = {
+        status: 'awaiting_government_approval',
+        submitted_at: new Date().toISOString(),
+        actual_cost: Number(wo.actual_cost || 0) + costIncurred,
+        actual_completion_date: req.body.completion_date || new Date().toISOString().slice(0, 10),
+      };
+      let { error: woCompErr } = await supabaseAdmin
         .from('work_orders')
-        .update({
-          status: 'awaiting_government_approval',
-          submitted_at: new Date().toISOString(),
-          actual_cost: Number(wo.actual_cost || 0) + costIncurred,
-          actual_completion_date: req.body.completion_date || new Date().toISOString().slice(0, 10),
-        })
+        .update(woCompPayload)
         .eq('id', wo.id);
+
+      if (woCompErr && isSchemaMismatch(woCompErr)) {
+        await supabaseAdmin
+          .from('work_orders')
+          .update({
+            status: 'awaiting_repair_verification',
+            actual_cost: Number(wo.actual_cost || 0) + costIncurred,
+            actual_completion_date: req.body.completion_date || new Date().toISOString().slice(0, 10),
+          })
+          .eq('id', wo.id);
+      }
 
       await supabaseAdmin
         .from('master_issues')
@@ -1103,7 +1311,7 @@ router.post(
         if (u) afterUrls.push(u);
       }
 
-      const { data: progress, error } = await supabaseAdmin
+      let { data: progress, error } = await supabaseAdmin
         .from('work_progress')
         .insert({
           work_order_id: wo.id,
@@ -1119,6 +1327,25 @@ router.post(
         .select('*')
         .single();
 
+      if (error && isSchemaMismatch(error)) {
+        const retry = await supabaseAdmin
+          .from('work_progress')
+          .insert({
+            work_order_id: wo.id,
+            updated_by: req.profile.id,
+            progress_percent: parsed.progress_percent,
+            status_note: parsed.status_note,
+            materials_used: parsed.materials_used,
+            actual_cost_incurred: parsed.actual_cost_incurred,
+            before_media_urls: beforeUrls,
+            after_media_urls: afterUrls,
+          })
+          .select('*')
+          .single();
+        progress = retry.data;
+        error = retry.error;
+      }
+
       if (error) throw error;
 
       const newStatus =
@@ -1126,7 +1353,7 @@ router.post(
           ? 'awaiting_government_approval'
           : 'in_progress';
 
-      await supabaseAdmin
+      const { error: woProgErr } = await supabaseAdmin
         .from('work_orders')
         .update({
           status: newStatus,
@@ -1136,6 +1363,18 @@ router.post(
             newStatus === 'awaiting_government_approval' ? new Date().toISOString().slice(0, 10) : null,
         })
         .eq('id', wo.id);
+
+      if (woProgErr && isSchemaMismatch(woProgErr)) {
+        await supabaseAdmin
+          .from('work_orders')
+          .update({
+            status: newStatus === 'awaiting_government_approval' ? 'awaiting_repair_verification' : 'in_progress',
+            actual_cost: Number(wo.actual_cost || 0) + Number(parsed.actual_cost_incurred || 0),
+            actual_completion_date:
+              newStatus === 'awaiting_government_approval' ? new Date().toISOString().slice(0, 10) : null,
+          })
+          .eq('id', wo.id);
+      }
 
       const nextIssueStatus =
         newStatus === 'awaiting_government_approval' ? 'awaiting_repair_verification' : 'in_progress';
@@ -1200,13 +1439,22 @@ router.post(
       const isApproved = parsed.verification_status === 'approved_resolved';
       const nextStatus = isApproved ? 'resolved' : 'reopened';
 
-      await supabaseAdmin
+      let { error: woVerifyErr } = await supabaseAdmin
         .from('work_orders')
         .update({
           status: isApproved ? 'approved' : 'rejected',
           rejection_reason: isApproved ? null : parsed.observations,
         })
         .eq('id', wo.id);
+
+      if (woVerifyErr && isSchemaMismatch(woVerifyErr)) {
+        await supabaseAdmin
+          .from('work_orders')
+          .update({
+            status: isApproved ? 'resolved' : 'reopened',
+          })
+          .eq('id', wo.id);
+      }
 
       const { data: issue } = await supabaseAdmin
         .from('master_issues')

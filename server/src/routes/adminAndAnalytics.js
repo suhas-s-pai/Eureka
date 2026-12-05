@@ -117,81 +117,420 @@ router.patch('/admin/users/:id', authenticate, authorize(ROLES.GOVERNMENT_ADMIN)
 });
 
 // ============================================================================
-// FIELD ENGINEERS & BLOCKING (Government Admin & Department Officers)
+// FIELD ENGINEERS, PROVISIONING, AVAILABILITY & BLOCKING
 // ============================================================================
+function isMissingSchemaError(err) {
+  return ['42P01', 'PGRST205', 'PGRST200', '42703', 'PGRST204'].includes(err?.code);
+}
+
+async function fetchEngineersWithTelemetry() {
+  let { data: engineers, error } = await supabaseAdmin
+    .from('profiles')
+    .select(
+      'id, full_name, email, phone, role, department_id, locality, ward, expertise, assigned_jurisdiction, availability_status, account_status, block_reason, blocked_at, created_at, department:departments(id, name, code)'
+    )
+    .in('role', [ROLES.FIELD_INSPECTOR, ROLES.ENGINEER])
+    .order('full_name', { ascending: true });
+
+  if (error && (error.code === '42703' || error.code === 'PGRST204')) {
+    const retry = await supabaseAdmin
+      .from('profiles')
+      .select(
+        'id, full_name, email, phone, role, department_id, locality, ward, account_status, created_at, department:departments(id, name, code)'
+      )
+      .in('role', [ROLES.FIELD_INSPECTOR, ROLES.ENGINEER])
+      .order('full_name', { ascending: true });
+    engineers = retry.data;
+    error = retry.error;
+  }
+
+  if (error) throw error;
+
+  const engineerIds = (engineers || []).map((e) => e.id);
+
+  const [reqsRes, inspRes, appsRes, auditsRes] = await Promise.all([
+    supabaseAdmin
+      .from('field_verification_requests')
+      .select('id, engineer_id, status')
+      .then((r) => (r.error ? { data: [] } : r))
+      .catch(() => ({ data: [] })),
+    supabaseAdmin
+      .from('inspections')
+      .select('id, inspector_id, verification_result, inspected_at')
+      .then((r) => (r.error ? { data: [] } : r))
+      .catch(() => ({ data: [] })),
+    supabaseAdmin
+      .from('field_engineer_applications')
+      .select('user_id, application_code, qualification, specialization, technical_skills, service_area, years_of_experience, status')
+      .eq('status', 'APPROVED')
+      .then((r) => (r.error ? { data: [] } : r))
+      .catch(() => ({ data: [] })),
+    engineerIds.length > 0
+      ? supabaseAdmin
+          .from('audit_logs')
+          .select('entity_id, action, reason, new_value, user_email, created_at')
+          .in('entity_id', engineerIds)
+          .in('action', [
+            'FIELD_ENGINEER_BLOCKED',
+            'FIELD_ENGINEER_REACTIVATED',
+            'FIELD_ENGINEER_AVAILABILITY_UPDATED',
+            'FIELD_ENGINEER_PROVISIONED',
+          ])
+          .order('created_at', { ascending: false })
+          .then((r) => (r.error ? { data: [] } : r))
+          .catch(() => ({ data: [] }))
+      : Promise.resolve({ data: [] }),
+  ]);
+
+  const appByUser = {};
+  for (const a of appsRes.data || []) {
+    appByUser[a.user_id] = a;
+  }
+
+  const blockMetaByEng = {};
+  const availMetaByEng = {};
+  const provisionMetaByEng = {};
+  for (const a of auditsRes.data || []) {
+    if (
+      !blockMetaByEng[a.entity_id] &&
+      ['FIELD_ENGINEER_BLOCKED', 'FIELD_ENGINEER_REACTIVATED'].includes(a.action)
+    ) {
+      blockMetaByEng[a.entity_id] = a;
+    }
+    if (!availMetaByEng[a.entity_id] && a.action === 'FIELD_ENGINEER_AVAILABILITY_UPDATED') {
+      availMetaByEng[a.entity_id] = a;
+    }
+    if (!provisionMetaByEng[a.entity_id] && a.action === 'FIELD_ENGINEER_PROVISIONED') {
+      provisionMetaByEng[a.entity_id] = a;
+    }
+  }
+
+  const activeStatuses = ['pending', 'assigned', 'accepted', 'in_progress', 'in_review', 'report_submitted'];
+  const completedReqStatuses = ['reviewed', 'approved', 'completed'];
+  const countsByEng = {};
+  for (const r of reqsRes.data || []) {
+    if (!countsByEng[r.engineer_id]) {
+      countsByEng[r.engineer_id] = { total: 0, pending: 0, completed: 0, activeSite: 0 };
+    }
+    countsByEng[r.engineer_id].total += 1;
+    if (activeStatuses.includes(r.status)) countsByEng[r.engineer_id].pending += 1;
+    if (completedReqStatuses.includes(r.status)) countsByEng[r.engineer_id].completed += 1;
+    if (['pending', 'assigned', 'accepted', 'in_progress'].includes(r.status)) {
+      countsByEng[r.engineer_id].activeSite += 1;
+    }
+  }
+
+  const inspCountsByEng = {};
+  for (const ins of inspRes.data || []) {
+    if (!ins.inspector_id) continue;
+    inspCountsByEng[ins.inspector_id] = (inspCountsByEng[ins.inspector_id] || 0) + 1;
+  }
+
+  return (engineers || []).map((e) => {
+    const appInfo = appByUser[e.id];
+    const blockAudit = blockMetaByEng[e.id];
+    const availAudit = availMetaByEng[e.id];
+    const provAudit = provisionMetaByEng[e.id];
+
+    const isBlocked = e.account_status !== 'active';
+    const pendingCount = countsByEng[e.id]?.pending || 0;
+    const completedCount = Math.max(countsByEng[e.id]?.completed || 0, inspCountsByEng[e.id] || 0);
+    const totalCount = Math.max(countsByEng[e.id]?.total || 0, completedCount + pendingCount);
+
+    const resolvedAvailability =
+      e.availability_status ||
+      availAudit?.new_value?.availability_status ||
+      provAudit?.new_value?.availability_status ||
+      (pendingCount >= 4 ? 'busy' : 'available');
+
+    const resolvedBlockReason = isBlocked
+      ? e.block_reason ||
+        (blockAudit?.action === 'FIELD_ENGINEER_BLOCKED' ? blockAudit.reason : null) ||
+        'Account blocked by Government Administrator'
+      : null;
+
+    const resolvedBlockedAt = isBlocked
+      ? e.blocked_at || (blockAudit?.action === 'FIELD_ENGINEER_BLOCKED' ? blockAudit.created_at : null)
+      : null;
+
+    return {
+      ...e,
+      expertise:
+        e.expertise ||
+        [appInfo?.specialization, appInfo?.technical_skills].filter(Boolean).join(' — ') ||
+        (e.role === ROLES.ENGINEER
+          ? 'Civil & Road Structural Inspection'
+          : 'Field Infrastructure Verification'),
+      assigned_jurisdiction:
+        e.assigned_jurisdiction ||
+        provAudit?.new_value?.assigned_jurisdiction ||
+        appInfo?.service_area ||
+        [e.locality, e.ward].filter(Boolean).join(' • ') ||
+        'Mangalore City Limits',
+      availability_status: isBlocked ? 'unavailable' : resolvedAvailability,
+      account_blocked: isBlocked,
+      block_reason: resolvedBlockReason,
+      blocked_at: resolvedBlockedAt,
+      blocked_by_email:
+        isBlocked && blockAudit?.action === 'FIELD_ENGINEER_BLOCKED' ? blockAudit.user_email : null,
+      assignments_total: totalCount,
+      assignments_completed: completedCount,
+      assignments_pending: pendingCount,
+      active_inspections: countsByEng[e.id]?.activeSite || 0,
+      application_code: appInfo?.application_code || null,
+      qualification: appInfo?.qualification || null,
+    };
+  });
+}
+
 router.get(
   '/admin/engineers',
   authenticate,
   authorize(ROLES.GOVERNMENT_ADMIN, ROLES.DEPARTMENT_OFFICER),
   async (req, res, next) => {
     try {
-      let { data: engineers, error } = await supabaseAdmin
-        .from('profiles')
-        .select('id, full_name, email, phone, role, locality, ward, expertise, assigned_jurisdiction, availability_status, account_status, block_reason, blocked_at, department:departments(id, name, code)')
-        .in('role', [ROLES.FIELD_INSPECTOR, ROLES.ENGINEER])
-        .order('full_name', { ascending: true });
+      const enriched = await fetchEngineersWithTelemetry();
+      return sendSuccess(res, 'Field engineers retrieved', { engineers: enriched });
+    } catch (err) {
+      return next(err);
+    }
+  }
+);
 
-      if (error && error.code === '42703') {
-        const retry = await supabaseAdmin
-          .from('profiles')
-          .select('id, full_name, email, phone, role, locality, ward, account_status, block_reason, blocked_at, department:departments(id, name, code)')
-          .in('role', [ROLES.FIELD_INSPECTOR, ROLES.ENGINEER])
-          .order('full_name', { ascending: true });
-        engineers = retry.data;
-        error = retry.error;
-      }
+router.get(
+  '/admin/engineers/:id',
+  authenticate,
+  authorize(ROLES.GOVERNMENT_ADMIN, ROLES.DEPARTMENT_OFFICER),
+  async (req, res, next) => {
+    try {
+      const all = await fetchEngineersWithTelemetry();
+      const engineer = all.find((e) => e.id === req.params.id);
+      if (!engineer) throw new AppError('Field engineer not found', 404);
 
-      if (error) throw error;
-
-      const [{ data: reqs }, { data: engApps }] = await Promise.all([
-        supabaseAdmin.from('field_verification_requests').select('engineer_id, status'),
+      const [reqsRes, inspRes, auditsRes] = await Promise.all([
         supabaseAdmin
-          .from('field_engineer_applications')
-          .select('user_id, specialization, technical_skills, service_area, years_of_experience')
-          .eq('status', 'APPROVED')
-          .then((r) => r)
+          .from('field_verification_requests')
+          .select('*, master_issue:master_issues(id, issue_code, title, locality, status)')
+          .eq('engineer_id', req.params.id)
+          .order('created_at', { ascending: false })
+          .then((r) => (r.error ? { data: [] } : r))
+          .catch(() => ({ data: [] })),
+        supabaseAdmin
+          .from('inspections')
+          .select('*, master_issue:master_issues(id, issue_code, title, locality, status)')
+          .eq('inspector_id', req.params.id)
+          .order('inspected_at', { ascending: false })
+          .then((r) => (r.error ? { data: [] } : r))
+          .catch(() => ({ data: [] })),
+        supabaseAdmin
+          .from('audit_logs')
+          .select('*')
+          .eq('entity_id', req.params.id)
+          .order('created_at', { ascending: false })
+          .limit(30)
+          .then((r) => (r.error ? { data: [] } : r))
           .catch(() => ({ data: [] })),
       ]);
 
-      const appByUser = {};
-      for (const a of engApps || []) {
-        appByUser[a.user_id] = a;
+      return sendSuccess(res, 'Engineer details retrieved', {
+        engineer,
+        assignments: reqsRes.data || [],
+        inspections: inspRes.data || [],
+        audit_history: auditsRes.data || [],
+      });
+    } catch (err) {
+      return next(err);
+    }
+  }
+);
+
+router.post(
+  '/admin/engineers/provision',
+  authenticate,
+  authorize(ROLES.GOVERNMENT_ADMIN),
+  async (req, res, next) => {
+    try {
+      const {
+        application_id,
+        email,
+        password,
+        full_name,
+        phone,
+        role = ROLES.ENGINEER,
+        department_id,
+        assigned_jurisdiction,
+        locality,
+        availability_status = 'available',
+        account_status = 'active',
+      } = req.body;
+
+      if (![ROLES.ENGINEER, ROLES.FIELD_INSPECTOR].includes(role)) {
+        throw new AppError('Provisioned role must be engineer or field_inspector.', 400);
+      }
+      if (!['available', 'busy', 'unavailable'].includes(availability_status)) {
+        throw new AppError('Invalid availability_status. Must be available, busy, or unavailable.', 400);
       }
 
-      const activeStatuses = ['pending', 'assigned', 'in_progress', 'in_review', 'report_submitted'];
-      const countsByEng = {};
-      for (const r of reqs || []) {
-        if (!countsByEng[r.engineer_id]) countsByEng[r.engineer_id] = { total: 0, pending: 0, activeSite: 0 };
-        countsByEng[r.engineer_id].total += 1;
-        if (activeStatuses.includes(r.status)) countsByEng[r.engineer_id].pending += 1;
-        if (['pending', 'assigned', 'in_progress'].includes(r.status)) countsByEng[r.engineer_id].activeSite += 1;
+      let targetUserId = null;
+      let resolvedName = full_name;
+      let resolvedLocality = locality || assigned_jurisdiction || 'Mangalore';
+
+      if (application_id) {
+        const { data: appRow, error: appErr } = await supabaseAdmin
+          .from('field_engineer_applications')
+          .select('*')
+          .eq('id', application_id)
+          .single();
+
+        if (appErr || !appRow) throw new AppError('Field Engineer application not found', 404);
+        if (appRow.status !== 'APPROVED') {
+          throw new AppError('Only APPROVED Field Engineer applications can be provisioned here.', 400);
+        }
+
+        const { data: existingProf } = await supabaseAdmin
+          .from('profiles')
+          .select('id, role, account_status')
+          .eq('id', appRow.user_id)
+          .maybeSingle();
+
+        if (
+          existingProf &&
+          [ROLES.ENGINEER, ROLES.FIELD_INSPECTOR].includes(existingProf.role) &&
+          existingProf.account_status === 'active'
+        ) {
+          throw new AppError(
+            `Duplicate provisioning prevented: ${appRow.full_name} (${appRow.application_code}) is already provisioned as an active ${existingProf.role}.`,
+            409
+          );
+        }
+
+        targetUserId = appRow.user_id;
+        resolvedName = resolvedName || appRow.full_name;
+        resolvedLocality = locality || assigned_jurisdiction || appRow.service_area || 'Mangalore';
+      } else {
+        if (!email || !password || !full_name) {
+          throw new AppError('email, password, and full_name are required when creating a new engineer account.', 400);
+        }
+        const { data: authData, error: authErr } = await supabaseAdmin.auth.admin.createUser({
+          email,
+          password,
+          email_confirm: true,
+          user_metadata: {
+            full_name,
+            phone: phone || null,
+            locality: resolvedLocality,
+          },
+        });
+        if (authErr) throw new AppError(authErr.message, 400);
+        targetUserId = authData.user.id;
       }
 
-      const enriched = (engineers || []).map((e) => {
-        const appInfo = appByUser[e.id];
-        const activeCount = countsByEng[e.id]?.pending || 0;
-        return {
-          ...e,
-          expertise:
-            e.expertise ||
-            [appInfo?.specialization, appInfo?.technical_skills].filter(Boolean).join(' — ') ||
-            (e.role === ROLES.ENGINEER ? 'Civil & Road Structural Inspection' : 'Field Infrastructure Verification'),
-          assigned_jurisdiction:
-            e.assigned_jurisdiction ||
-            appInfo?.service_area ||
-            [e.locality, e.ward].filter(Boolean).join(' • ') ||
-            'Mangalore City Limits',
-          availability_status:
-            e.account_status !== 'active'
-              ? 'suspended'
-              : e.availability_status || (activeCount >= 4 ? 'busy' : 'available'),
-          assignments_total: countsByEng[e.id]?.total || 0,
-          assignments_pending: activeCount,
-          active_inspections: countsByEng[e.id]?.activeSite || 0,
-        };
+      const extendedPayload = {
+        role,
+        department_id: department_id || null,
+        full_name: resolvedName,
+        phone: phone || null,
+        locality: resolvedLocality,
+        assigned_jurisdiction: assigned_jurisdiction || resolvedLocality,
+        availability_status,
+        account_status,
+      };
+
+      let { data: profile, error: profErr } = await supabaseAdmin
+        .from('profiles')
+        .update(extendedPayload)
+        .eq('id', targetUserId)
+        .select('*')
+        .single();
+
+      if (profErr && isMissingSchemaError(profErr)) {
+        const retry = await supabaseAdmin
+          .from('profiles')
+          .update({
+            role,
+            department_id: department_id || null,
+            full_name: resolvedName,
+            phone: phone || null,
+            locality: resolvedLocality,
+            account_status,
+          })
+          .eq('id', targetUserId)
+          .select('*')
+          .single();
+        profile = retry.data;
+        profErr = retry.error;
+      }
+
+      if (profErr) throw profErr;
+
+      await logAudit({
+        user: req.profile,
+        action: 'FIELD_ENGINEER_PROVISIONED',
+        entityType: 'profile',
+        entityId: targetUserId,
+        newValue: {
+          role,
+          department_id: department_id || null,
+          assigned_jurisdiction: assigned_jurisdiction || resolvedLocality,
+          availability_status,
+          account_status,
+          application_id: application_id || null,
+        },
       });
 
-      return sendSuccess(res, 'Field engineers retrieved', { engineers: enriched });
+      return sendSuccess(res, 'Field engineer provisioned successfully', { engineer: profile }, 201);
+    } catch (err) {
+      return next(err);
+    }
+  }
+);
+
+router.patch(
+  '/admin/engineers/:id/availability',
+  authenticate,
+  authorize(ROLES.GOVERNMENT_ADMIN, ROLES.DEPARTMENT_OFFICER),
+  async (req, res, next) => {
+    try {
+      const { availability_status } = req.body;
+      if (!['available', 'busy', 'unavailable'].includes(availability_status)) {
+        throw new AppError('availability_status must be available, busy, or unavailable.', 400);
+      }
+
+      const { data: existing, error: fetchErr } = await supabaseAdmin
+        .from('profiles')
+        .select('id, full_name, role, account_status')
+        .eq('id', req.params.id)
+        .single();
+
+      if (fetchErr || !existing) throw new AppError('Field engineer not found', 404);
+      if (![ROLES.ENGINEER, ROLES.FIELD_INSPECTOR].includes(existing.role)) {
+        throw new AppError('Profile is not a field engineer or inspector.', 400);
+      }
+      if (existing.account_status !== 'active' && availability_status === 'available') {
+        throw new AppError('Blocked engineers cannot be marked available until unblocked.', 400);
+      }
+
+      const { error: updErr } = await supabaseAdmin
+        .from('profiles')
+        .update({ availability_status })
+        .eq('id', req.params.id);
+
+      if (updErr && !isMissingSchemaError(updErr)) {
+        throw updErr;
+      }
+
+      await logAudit({
+        user: req.profile,
+        action: 'FIELD_ENGINEER_AVAILABILITY_UPDATED',
+        entityType: 'profile',
+        entityId: req.params.id,
+        newValue: { availability_status },
+      });
+
+      return sendSuccess(res, `Availability updated to ${availability_status}`, {
+        engineer_id: req.params.id,
+        availability_status,
+      });
     } catch (err) {
       return next(err);
     }
@@ -212,39 +551,90 @@ router.patch(
 
       const { data: existing } = await supabaseAdmin
         .from('profiles')
-        .select('id, full_name, account_status, block_reason')
+        .select('id, full_name, role, account_status')
         .eq('id', req.params.id)
         .single();
 
       if (!existing) throw new AppError('Field engineer not found', 404);
 
-      const updates = shouldBlock
-        ? { account_status: 'suspended', block_reason: String(reason).trim(), blocked_at: new Date().toISOString() }
-        : { account_status: 'active', block_reason: null, blocked_at: null };
+      const now = new Date().toISOString();
+      const fullUpdates = shouldBlock
+        ? {
+            account_status: 'suspended',
+            block_reason: String(reason).trim(),
+            blocked_at: now,
+            availability_status: 'unavailable',
+          }
+        : {
+            account_status: 'active',
+            block_reason: null,
+            blocked_at: null,
+            availability_status: 'available',
+          };
 
-      const { data: updated, error } = await supabaseAdmin
+      let { data: updated, error } = await supabaseAdmin
         .from('profiles')
-        .update(updates)
+        .update(fullUpdates)
         .eq('id', req.params.id)
         .select('*')
         .single();
 
+      if (error && isMissingSchemaError(error)) {
+        const retry = await supabaseAdmin
+          .from('profiles')
+          .update({ account_status: shouldBlock ? 'suspended' : 'active' })
+          .eq('id', req.params.id)
+          .select('*')
+          .single();
+        updated = retry.data;
+        error = retry.error;
+      }
+
       if (error) throw error;
+
+      // Cancel unstarted/pending assignments when blocking while preserving all inspection history
+      if (shouldBlock) {
+        try {
+          await supabaseAdmin
+            .from('field_verification_requests')
+            .update({
+              status: 'cancelled',
+              government_decision_reason: `Engineer blocked: ${String(reason).trim()}`,
+              reviewed_by: req.profile.id,
+              reviewed_at: now,
+            })
+            .eq('engineer_id', req.params.id)
+            .in('status', ['pending', 'assigned']);
+        } catch {
+          // Graceful no-op if field_verification_requests table is not yet initialized
+        }
+      }
 
       await logAudit({
         user: req.profile,
         action: shouldBlock ? 'FIELD_ENGINEER_BLOCKED' : 'FIELD_ENGINEER_REACTIVATED',
         entityType: 'profile',
         entityId: req.params.id,
-        previousValue: { account_status: existing.account_status, block_reason: existing.block_reason },
-        newValue: updates,
-        reason: reason || 'Reactivated by administrator',
+        previousValue: { account_status: existing.account_status },
+        newValue: {
+          account_status: updated.account_status,
+          block_reason: shouldBlock ? String(reason).trim() : null,
+          acted_by: req.profile.id,
+          acted_at: now,
+        },
+        reason: shouldBlock ? String(reason).trim() : reason || 'Reactivated by administrator',
       });
 
       return sendSuccess(
         res,
         shouldBlock ? 'Field engineer blocked' : 'Field engineer reactivated',
-        { engineer: updated }
+        {
+          engineer: {
+            ...updated,
+            block_reason: shouldBlock ? String(reason).trim() : null,
+            blocked_at: shouldBlock ? now : null,
+          },
+        }
       );
     } catch (err) {
       return next(err);

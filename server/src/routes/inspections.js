@@ -16,6 +16,44 @@ import {
 
 const router = express.Router();
 
+function isMissingSchemaError(err) {
+  return ['42P01', 'PGRST205', 'PGRST200', '42703', 'PGRST204'].includes(err?.code);
+}
+
+async function resolveEngineerAvailability(engineerId) {
+  let { data: eng, error: engErr } = await supabaseAdmin
+    .from('profiles')
+    .select('id, full_name, role, account_status, availability_status')
+    .eq('id', engineerId)
+    .single();
+
+  if (engErr && (engErr.code === '42703' || engErr.code === 'PGRST204')) {
+    const retry = await supabaseAdmin
+      .from('profiles')
+      .select('id, full_name, role, account_status')
+      .eq('id', engineerId)
+      .single();
+    eng = retry.data;
+    engErr = retry.error;
+  }
+
+  if (engErr || !eng) return { engineer: null, availability: null };
+
+  let availability = eng.availability_status || null;
+  if (!availability) {
+    const { data: availAudit } = await supabaseAdmin
+      .from('audit_logs')
+      .select('new_value')
+      .eq('entity_id', engineerId)
+      .eq('action', 'FIELD_ENGINEER_AVAILABILITY_UPDATED')
+      .order('created_at', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    availability = availAudit?.new_value?.availability_status || 'available';
+  }
+  return { engineer: eng, availability };
+}
+
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 5 * 1024 * 1024, files: 5 },
@@ -29,28 +67,96 @@ const upload = multer({
 router.get('/', authenticate, authorize(...OFFICIAL_ROLES), async (req, res, next) => {
   try {
     const db = req.dbClient || supabaseAdmin;
-    let query = db
-      .from('inspections')
-      .select(`
-        *,
-        master_issue:master_issues(
-          id, issue_code, title, description, locality, status, risk_score, latitude, longitude, address,
-          category:issue_categories(id, name, slug),
-          media:report_media(id, public_url, media_type)
-        ),
-        inspector:profiles!inspections_inspector_id_fkey(id, full_name, email, role),
-        verification_request:field_verification_requests!inspections_verification_request_id_fkey(id, request_code, reason, instructions, status)
-      `)
-      .order('inspected_at', { ascending: false })
-      .limit(100);
+    const runSelect = (includeReqJoin) => {
+      let query = db
+        .from('inspections')
+        .select(
+          includeReqJoin
+            ? `
+              *,
+              master_issue:master_issues(
+                id, issue_code, title, description, locality, status, risk_score, latitude, longitude, address,
+                category:issue_categories(id, name, slug),
+                media:report_media(id, public_url, media_type)
+              ),
+              inspector:profiles!inspections_inspector_id_fkey(id, full_name, email, role),
+              verification_request:field_verification_requests!inspections_verification_request_id_fkey(id, request_code, reason, instructions, status)
+            `
+            : `
+              *,
+              master_issue:master_issues(
+                id, issue_code, title, description, locality, status, risk_score, latitude, longitude, address,
+                category:issue_categories(id, name, slug),
+                media:report_media(id, public_url, media_type)
+              ),
+              inspector:profiles!inspections_inspector_id_fkey(id, full_name, email, role)
+            `
+        )
+        .order('inspected_at', { ascending: false })
+        .limit(100);
 
-    if ([ROLES.FIELD_INSPECTOR, ROLES.ENGINEER].includes(req.profile.role)) {
-      query = query.eq('inspector_id', req.profile.id);
+      if ([ROLES.FIELD_INSPECTOR, ROLES.ENGINEER].includes(req.profile.role)) {
+        query = query.eq('inspector_id', req.profile.id);
+      }
+      return query;
+    };
+
+    let { data, error } = await runSelect(true);
+    if (error && isMissingSchemaError(error)) {
+      const retry = await runSelect(false);
+      data = retry.data;
+      error = retry.error;
+    }
+    if (error) throw error;
+
+    const list = data || [];
+    const inspIds = list.map((i) => i.id).filter(Boolean);
+    const historyByInsp = {};
+    if (inspIds.length > 0) {
+      const { data: reviewAudits } = await supabaseAdmin
+        .from('audit_logs')
+        .select('*')
+        .in('entity_id', inspIds)
+        .in('action', [
+          'INSPECTION_APPROVED',
+          'INSPECTION_REJECTED',
+          'INSPECTION_INFO_REQUESTED',
+          'INSPECTION_REINSPECTION_REQUESTED',
+        ])
+        .order('created_at', { ascending: false });
+
+      for (const a of reviewAudits || []) {
+        if (!historyByInsp[a.entity_id]) historyByInsp[a.entity_id] = [];
+        historyByInsp[a.entity_id].push(a);
+      }
     }
 
-    const { data, error } = await query;
-    if (error) throw error;
-    return sendSuccess(res, 'Inspections retrieved', { inspections: data || [] });
+    const enriched = list.map((ins) => {
+      const history = historyByInsp[ins.id] || [];
+      const latestAction = history[0]?.action;
+      const derivedReviewStatus =
+        ins.government_review_status ||
+        (latestAction === 'INSPECTION_APPROVED'
+          ? 'approved'
+          : latestAction === 'INSPECTION_REJECTED'
+          ? 'rejected'
+          : latestAction === 'INSPECTION_INFO_REQUESTED'
+          ? 'needs_info'
+          : 'pending_verification');
+
+      return {
+        ...ins,
+        government_review_status: derivedReviewStatus,
+        government_rejection_reason:
+          ins.government_rejection_reason ||
+          (derivedReviewStatus === 'rejected' || derivedReviewStatus === 'needs_info'
+            ? history[0]?.reason || null
+            : null),
+        review_history: history,
+      };
+    });
+
+    return sendSuccess(res, 'Inspections retrieved', { inspections: enriched });
   } catch (err) {
     return next(err);
   }
@@ -79,8 +185,18 @@ router.get('/requests', authenticate, authorize(...OFFICIAL_ROLES), async (req, 
     }
 
     const { data, error } = await query;
+    if (error && isMissingSchemaError(error)) {
+      return sendSuccess(res, 'Field verification requests schema not yet initialized', {
+        requests: [],
+        schema_ready: false,
+        warning: 'Field verification requests table (migration 009) is not yet initialized in Supabase.',
+      });
+    }
     if (error) throw error;
-    return sendSuccess(res, 'Verification requests retrieved', { requests: data || [] });
+    return sendSuccess(res, 'Verification requests retrieved', {
+      requests: data || [],
+      schema_ready: true,
+    });
   } catch (err) {
     return next(err);
   }
@@ -107,15 +223,17 @@ router.post(
         throw new AppError('master_issue_id, engineer_id, and reason are required', 400);
       }
 
-      const { data: eng, error: engErr } = await supabaseAdmin
-        .from('profiles')
-        .select('id, full_name, role, account_status')
-        .eq('id', engineer_id)
-        .single();
+      const { engineer: eng, availability } = await resolveEngineerAvailability(engineer_id);
 
-      if (engErr || !eng) throw new AppError('Field engineer not found', 404);
+      if (!eng) throw new AppError('Field engineer not found', 404);
       if (eng.account_status !== 'active') {
         throw new AppError(`Cannot assign: engineer account is ${eng.account_status}`, 400);
+      }
+      if (availability === 'unavailable') {
+        throw new AppError(`Cannot assign: ${eng.full_name} is marked Unavailable.`, 400);
+      }
+      if (availability === 'busy' && !allow_reassignment) {
+        throw new AppError(`Cannot assign: ${eng.full_name} is currently Busy with active inspections.`, 409);
       }
 
       const { data: issue } = await supabaseAdmin
@@ -245,6 +363,139 @@ router.post(
 
       if (error) throw error;
       return sendSuccess(res, 'Inspection started', { request: updated });
+    } catch (err) {
+      return next(err);
+    }
+  }
+);
+
+// Update Verification Request status (Accepted, Rejected, Cancelled) & Reassign
+router.patch(
+  '/requests/:id/status',
+  authenticate,
+  authorize(...OFFICIAL_ROLES),
+  async (req, res, next) => {
+    try {
+      const { status, reason } = req.body;
+      const allowedStatuses = ['accepted', 'in_progress', 'rejected', 'cancelled'];
+      if (!allowedStatuses.includes(status)) {
+        throw new AppError(`Invalid status transition. Allowed: ${allowedStatuses.join(', ')}`, 400);
+      }
+
+      const { data: task, error: fetchErr } = await supabaseAdmin
+        .from('field_verification_requests')
+        .select('*')
+        .eq('id', req.params.id)
+        .single();
+
+      if (fetchErr || !task) throw new AppError('Verification request not found', 404);
+
+      const isEngRole = [ROLES.FIELD_INSPECTOR, ROLES.ENGINEER].includes(req.profile.role);
+      if (isEngRole && task.engineer_id !== req.profile.id) {
+        throw new AppError('Access denied to another engineer verification request.', 403);
+      }
+      if (status === 'cancelled' && isEngRole) {
+        throw new AppError('Only Government Admin or Department Officers can cancel a verification request.', 403);
+      }
+      if (['rejected', 'cancelled'].includes(status) && (!reason || String(reason).trim().length < 5)) {
+        throw new AppError('A reason (min 5 characters) is required when rejecting or cancelling.', 400);
+      }
+
+      const now = new Date().toISOString();
+      const { data: updated, error } = await supabaseAdmin
+        .from('field_verification_requests')
+        .update({
+          status,
+          government_decision_reason: reason ? String(reason).trim() : task.government_decision_reason,
+          reviewed_by: !isEngRole ? req.profile.id : task.reviewed_by,
+          reviewed_at: !isEngRole ? now : task.reviewed_at,
+        })
+        .eq('id', task.id)
+        .select('*')
+        .single();
+
+      if (error) throw error;
+
+      await logAudit({
+        user: req.profile,
+        action: `VERIFICATION_REQUEST_${status.toUpperCase()}`,
+        entityType: 'field_verification_request',
+        entityId: task.id,
+        relatedIssueId: task.master_issue_id,
+        previousValue: { status: task.status },
+        newValue: { status },
+        reason: reason || null,
+      });
+
+      return sendSuccess(res, `Verification request marked ${status}`, { request: updated });
+    } catch (err) {
+      return next(err);
+    }
+  }
+);
+
+router.post(
+  '/requests/:id/reassign',
+  authenticate,
+  authorize(ROLES.GOVERNMENT_ADMIN, ROLES.DEPARTMENT_OFFICER),
+  async (req, res, next) => {
+    try {
+      const { engineer_id, reason } = req.body;
+      if (!engineer_id || !reason || String(reason).trim().length < 5) {
+        throw new AppError('engineer_id and reassignment reason (min 5 chars) are required.', 400);
+      }
+
+      const { engineer: eng, availability } = await resolveEngineerAvailability(engineer_id);
+      if (!eng) throw new AppError('Target engineer not found', 404);
+      if (eng.account_status !== 'active') {
+        throw new AppError(`Cannot reassign: engineer account is ${eng.account_status}`, 400);
+      }
+      if (availability === 'unavailable' || availability === 'busy') {
+        throw new AppError(`Cannot reassign: ${eng.full_name} is currently ${availability}.`, 409);
+      }
+
+      const { data: task, error: fetchErr } = await supabaseAdmin
+        .from('field_verification_requests')
+        .select('*')
+        .eq('id', req.params.id)
+        .single();
+      if (fetchErr || !task) throw new AppError('Verification request not found', 404);
+
+      const { data: updated, error } = await supabaseAdmin
+        .from('field_verification_requests')
+        .update({
+          engineer_id,
+          status: 'assigned',
+          government_decision_reason: `Reassigned: ${String(reason).trim()}`,
+          reviewed_by: req.profile.id,
+          reviewed_at: new Date().toISOString(),
+        })
+        .eq('id', task.id)
+        .select('*')
+        .single();
+
+      if (error) throw error;
+
+      await supabaseAdmin.from('notifications').insert({
+        user_id: engineer_id,
+        title: `Inspection Reassigned (${task.request_code || 'INS'})`,
+        message: `You have been assigned this inspection task. Reason: ${String(reason).trim()}`,
+        type: 'verification',
+        related_issue_id: task.master_issue_id,
+      });
+
+      await logAudit({
+        user: req.profile,
+        action: 'VERIFICATION_REQUEST_REASSIGNED',
+        entityType: 'field_verification_request',
+        entityId: task.id,
+        relatedIssueId: task.master_issue_id,
+        previousValue: { engineer_id: task.engineer_id, status: task.status },
+        newValue: { engineer_id, status: 'assigned' },
+        reason: String(reason).trim(),
+      });
+
+      return sendSuccess(res, `Verification request reassigned to ${eng.full_name}`, { request: updated });
     } catch (err) {
       return next(err);
     }
@@ -443,20 +694,21 @@ router.post(
   }
 );
 
-// Government Admin/Officer Approves or Rejects a submitted Inspection Report
+// Government Admin/Officer Approves, Rejects, or Requests More Info on a submitted Inspection Report
 router.patch(
   '/:id/review',
   authenticate,
   authorize(ROLES.GOVERNMENT_ADMIN, ROLES.DEPARTMENT_OFFICER),
   async (req, res, next) => {
     try {
-      const { action, rejection_reason } = req.body;
-      if (!['approve', 'reject'].includes(action)) {
-        throw new AppError('Invalid action. Must be approve or reject.', 400);
+      const { action, rejection_reason, notes } = req.body;
+      const reasonText = (rejection_reason || notes || '').trim();
+      if (!['approve', 'reject', 'needs_info'].includes(action)) {
+        throw new AppError('Invalid action. Must be approve, reject, or needs_info.', 400);
       }
 
-      if (action === 'reject' && (!rejection_reason || rejection_reason.trim().length < 5)) {
-        throw new AppError('A rejection reason (minimum 5 characters) is required.', 400);
+      if (['reject', 'needs_info'].includes(action) && reasonText.length < 5) {
+        throw new AppError('Please provide a reason or feedback (minimum 5 characters).', 400);
       }
 
       const { data: inspection, error: fetchErr } = await supabaseAdmin
@@ -468,13 +720,15 @@ router.patch(
       if (fetchErr || !inspection) throw new AppError('Inspection report not found', 404);
 
       const isApproved = action === 'approve';
+      const isNeedsInfo = action === 'needs_info';
       const now = new Date().toISOString();
 
-      const { data: updatedInsp, error: updErr } = await supabaseAdmin
+      let { data: updatedInsp, error: updErr } = await supabaseAdmin
         .from('inspections')
         .update({
-          government_review_status: isApproved ? 'approved' : 'rejected',
-          government_rejection_reason: isApproved ? null : rejection_reason.trim(),
+          government_review_status: isApproved ? 'approved' : isNeedsInfo ? 'needs_info' : 'rejected',
+          government_rejection_reason: isApproved ? null : reasonText,
+          verification_result: isApproved ? 'verified' : isNeedsInfo ? 'needs_more_evidence' : 'rejected',
           reviewed_by: req.profile.id,
           reviewed_at: now,
         })
@@ -482,22 +736,41 @@ router.patch(
         .select('*')
         .single();
 
+      if (updErr && isMissingSchemaError(updErr)) {
+        const retry = await supabaseAdmin
+          .from('inspections')
+          .update({
+            verification_result: isApproved ? 'verified' : isNeedsInfo ? 'needs_more_evidence' : 'rejected',
+          })
+          .eq('id', inspection.id)
+          .select('*')
+          .single();
+        updatedInsp = retry.data;
+        updErr = retry.error;
+      }
+
       if (updErr) throw updErr;
 
       if (inspection.verification_request_id) {
-        await supabaseAdmin
-          .from('field_verification_requests')
-          .update({
-            status: isApproved ? 'approved' : 'rejected',
-            government_decision_reason: isApproved ? 'Approved by Government Administration' : rejection_reason.trim(),
-            reviewed_by: req.profile.id,
-            reviewed_at: now,
-          })
-          .eq('id', inspection.verification_request_id);
+        try {
+          await supabaseAdmin
+            .from('field_verification_requests')
+            .update({
+              status: isApproved ? 'approved' : isNeedsInfo ? 'in_progress' : 'rejected',
+              government_decision_reason: isApproved ? 'Approved by Government Administration' : reasonText,
+              reviewed_by: req.profile.id,
+              reviewed_at: now,
+            })
+            .eq('id', inspection.verification_request_id);
+        } catch {
+          // Graceful no-op if unmigrated
+        }
       }
 
+      // Note: Inspection approval verifies the complaint (status: 'verified'), never marks it repaired ('resolved')
       if (isApproved) {
-        const isConfirmed = inspection.inspection_outcome !== 'issue_not_found' && inspection.verification_result !== 'rejected';
+        const isConfirmed =
+          inspection.inspection_outcome !== 'issue_not_found' && inspection.verification_result !== 'rejected';
         await supabaseAdmin
           .from('master_issues')
           .update(
@@ -508,31 +781,57 @@ router.patch(
           .eq('id', inspection.master_issue_id);
 
         await assessMasterIssueRisk(inspection.master_issue_id);
+      } else if (isNeedsInfo) {
+        await supabaseAdmin
+          .from('master_issues')
+          .update({ status: 'awaiting_verification', verification_status: 'urgent_verification_needed' })
+          .eq('id', inspection.master_issue_id);
       }
 
       await supabaseAdmin.from('notifications').insert({
         user_id: inspection.inspector_id,
-        title: isApproved ? 'Inspection Report Approved' : 'Inspection Report Rejected',
+        title: isApproved
+          ? 'Inspection Report Approved'
+          : isNeedsInfo
+          ? 'Additional Inspection Details Requested'
+          : 'Inspection Report Rejected',
         message: isApproved
           ? 'Your inspection findings have been approved by the Government Administration.'
-          : `Your inspection report was rejected. Reason: ${rejection_reason.trim()}`,
+          : reasonText,
         type: 'verification',
         related_issue_id: inspection.master_issue_id,
       });
 
       await logAudit({
         user: req.profile,
-        action: isApproved ? 'INSPECTION_APPROVED' : 'INSPECTION_REJECTED',
+        action: isApproved
+          ? 'INSPECTION_APPROVED'
+          : isNeedsInfo
+          ? 'INSPECTION_INFO_REQUESTED'
+          : 'INSPECTION_REJECTED',
         entityType: 'inspection',
         entityId: inspection.id,
         relatedIssueId: inspection.master_issue_id,
-        reason: isApproved ? 'Approved by government' : rejection_reason.trim(),
+        newValue: {
+          government_review_status: isApproved ? 'approved' : isNeedsInfo ? 'needs_info' : 'rejected',
+        },
+        reason: isApproved ? notes || 'Approved by government' : reasonText,
       });
 
       return sendSuccess(
         res,
-        isApproved ? 'Inspection approved and issue updated' : 'Inspection rejected',
-        { inspection: updatedInsp }
+        isApproved
+          ? 'Inspection approved and issue verified'
+          : isNeedsInfo
+          ? 'Requested additional information on inspection report'
+          : 'Inspection rejected',
+        {
+          inspection: {
+            ...updatedInsp,
+            government_review_status: isApproved ? 'approved' : isNeedsInfo ? 'needs_info' : 'rejected',
+            government_rejection_reason: isApproved ? null : reasonText,
+          },
+        }
       );
     } catch (err) {
       return next(err);

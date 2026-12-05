@@ -9,7 +9,7 @@ import { logAudit } from '../services/auditService.js';
 
 function mapTeamDbError(err, fallbackMsg) {
   console.error('[RepairTeams DB Error]', { code: err?.code, message: err?.message });
-  if (err?.code === '42P01') {
+  if (err?.code === '42P01' || err?.code === 'PGRST205') {
     return new AppError('Repair team applications table is not initialized. Please run migration 004 in Supabase SQL Editor.', 503);
   }
   if (err?.code === '23505') {
@@ -188,6 +188,15 @@ router.get(
         .select('*, applicant:profiles!repair_team_applications_user_id_fkey(id, full_name, email, role, account_status)')
         .order('created_at', { ascending: false });
 
+      if (error && (error.code === '42P01' || error.code === 'PGRST205')) {
+        return sendSuccess(res, 'Repair team applications table not yet initialized', {
+          applications: [],
+          summary: { total: 0, pending: 0, approved: 0, rejected: 0, suspended: 0 },
+          schema_ready: false,
+          warning: 'Repair team applications table (migration 004) is not yet initialized in Supabase.',
+        });
+      }
+
       if (error) throw error;
 
       const list = data || [];
@@ -199,7 +208,11 @@ router.get(
         suspended: list.filter((a) => a.status === 'SUSPENDED').length,
       };
 
-      return sendSuccess(res, 'Repair team applications retrieved', { applications: list, summary });
+      return sendSuccess(res, 'Repair team applications retrieved', {
+        applications: list,
+        summary,
+        schema_ready: true,
+      });
     } catch (err) {
       return next(err);
     }
@@ -231,8 +244,12 @@ router.patch(
       }
 
       if (action === 'approve') {
-        // 1. Create or activate maintenance_teams record
-        const { data: team, error: teamErr } = await supabaseAdmin
+        if (appRow.status === 'APPROVED' && appRow.approved_team_id) {
+          throw new AppError(`Application ${appRow.application_code} is already approved and provisioned.`, 409);
+        }
+
+        // 1. Create or activate maintenance_teams record (fallback safely if extended columns unmigrated)
+        let { data: team, error: teamErr } = await supabaseAdmin
           .from('maintenance_teams')
           .upsert(
             {
@@ -254,6 +271,25 @@ router.patch(
           )
           .select('*')
           .single();
+
+        if (teamErr && ['42703', 'PGRST204'].includes(teamErr.code)) {
+          const retryTeam = await supabaseAdmin
+            .from('maintenance_teams')
+            .upsert(
+              {
+                name: appRow.team_name,
+                capacity_jobs: Math.max(3, appRow.team_size),
+                status: 'available',
+                base_locality: appRow.service_area,
+                contact_phone: appRow.contact_number,
+              },
+              { onConflict: 'name' }
+            )
+            .select('*')
+            .single();
+          team = retryTeam.data;
+          teamErr = retryTeam.error;
+        }
 
         if (teamErr) throw teamErr;
 
@@ -385,10 +421,17 @@ router.patch(
           .eq('id', appRow.approved_team_id);
       }
 
-      await supabaseAdmin
+      const { error: suspProfErr } = await supabaseAdmin
         .from('profiles')
         .update({ account_status: 'suspended', block_reason: reasonText, blocked_at: new Date().toISOString() })
         .eq('id', appRow.user_id);
+
+      if (suspProfErr && ['42703', 'PGRST204'].includes(suspProfErr.code)) {
+        await supabaseAdmin
+          .from('profiles')
+          .update({ account_status: 'suspended' })
+          .eq('id', appRow.user_id);
+      }
 
       await supabaseAdmin.from('notifications').insert({
         user_id: appRow.user_id,

@@ -25,7 +25,7 @@ const applyEngineerSchema = z.object({
 
 function mapDbError(err, fallbackMsg) {
   console.error('[FieldEngineerApps DB Error]', { code: err?.code, message: err?.message });
-  if (err?.code === '42P01') {
+  if (err?.code === '42P01' || err?.code === 'PGRST205') {
     return new AppError(
       'Field Engineer applications table is not initialized. Please run migration 008 in Supabase SQL Editor.',
       503
@@ -231,6 +231,7 @@ router.get(
         pending: list.filter((a) => ['PENDING', 'UNDER_REVIEW'].includes(a.status)).length,
         approved: list.filter((a) => a.status === 'APPROVED').length,
         rejected: list.filter((a) => a.status === 'REJECTED').length,
+        suspended: list.filter((a) => a.status === 'SUSPENDED').length,
       };
 
       return sendSuccess(res, 'Field Engineer applications retrieved', { applications: list, summary });
@@ -247,9 +248,9 @@ router.patch(
   authorize(ROLES.GOVERNMENT_ADMIN, ROLES.DEPARTMENT_OFFICER),
   async (req, res, next) => {
     try {
-      const { action, feedback, rejection_reason } = req.body;
-      if (!['approve', 'reject'].includes(action)) {
-        throw new AppError('Invalid review action. Must be approve or reject.', 400);
+      const { action, feedback, rejection_reason, department_id, assigned_jurisdiction } = req.body;
+      if (!['approve', 'reject', 'request_info', 'suspend'].includes(action)) {
+        throw new AppError('Invalid review action. Must be approve, reject, request_info, or suspend.', 400);
       }
 
       const db = req.dbClient || supabaseAdmin;
@@ -260,6 +261,83 @@ router.patch(
         .single();
 
       if (fetchErr || !appRow) throw new AppError('Field Engineer application not found', 404);
+
+      if (action === 'request_info') {
+        const infoText = (feedback || rejection_reason || 'Government requested additional supporting details.').trim();
+        const { data: updated, error: updErr } = await db
+          .from('field_engineer_applications')
+          .update({
+            status: 'UNDER_REVIEW',
+            government_feedback: infoText,
+            reviewed_by: req.profile.id,
+            reviewed_at: new Date().toISOString(),
+          })
+          .eq('id', appRow.id)
+          .select('*')
+          .single();
+
+        if (updErr) throw mapDbError(updErr, 'Could not request additional info.');
+
+        await supabaseAdmin.from('notifications').insert({
+          user_id: appRow.user_id,
+          title: `More Info Requested (${appRow.application_code})`,
+          message: infoText,
+          type: 'verification',
+        });
+
+        await logAudit({
+          user: req.profile,
+          action: 'FIELD_ENGINEER_APPLICATION_INFO_REQUESTED',
+          entityType: 'field_engineer_application',
+          entityId: appRow.id,
+          reason: infoText,
+        });
+
+        return sendSuccess(res, 'Requested additional information from applicant', { application: updated });
+      }
+
+      if (action === 'suspend') {
+        const reasonText = (rejection_reason || feedback || '').trim();
+        if (reasonText.length < 5) {
+          throw new AppError('A suspension reason (minimum 5 characters) is required.', 400);
+        }
+
+        const { data: updated, error: updErr } = await db
+          .from('field_engineer_applications')
+          .update({
+            status: 'SUSPENDED',
+            government_feedback: reasonText,
+            reviewed_by: req.profile.id,
+            reviewed_at: new Date().toISOString(),
+          })
+          .eq('id', appRow.id)
+          .select('*')
+          .single();
+
+        if (updErr) throw mapDbError(updErr, 'Could not suspend Field Engineer application.');
+
+        const { error: profSuspErr } = await supabaseAdmin
+          .from('profiles')
+          .update({ account_status: 'suspended', block_reason: reasonText, blocked_at: new Date().toISOString() })
+          .eq('id', appRow.user_id);
+
+        if (profSuspErr && ['42703', 'PGRST204'].includes(profSuspErr.code)) {
+          await supabaseAdmin
+            .from('profiles')
+            .update({ account_status: 'suspended' })
+            .eq('id', appRow.user_id);
+        }
+
+        await logAudit({
+          user: req.profile,
+          action: 'FIELD_ENGINEER_APPLICATION_SUSPENDED',
+          entityType: 'field_engineer_application',
+          entityId: appRow.id,
+          reason: reasonText,
+        });
+
+        return sendSuccess(res, 'Field Engineer suspended', { application: updated });
+      }
 
       if (action === 'reject') {
         if (!rejection_reason || rejection_reason.trim().length < 5) {
@@ -299,10 +377,32 @@ router.patch(
         return sendSuccess(res, 'Field Engineer application rejected', { application: updated });
       }
 
-      // Approve: provision authorized engineer role securely on backend
+      // Approve: prevent duplicate provisioning & assign authorized engineer role
+      const { data: existingProf } = await supabaseAdmin
+        .from('profiles')
+        .select('id, role, account_status')
+        .eq('id', appRow.user_id)
+        .maybeSingle();
+
+      if (appRow.status === 'APPROVED' && existingProf?.role === ROLES.ENGINEER && existingProf?.account_status === 'active') {
+        throw new AppError(
+          `Application ${appRow.application_code} is already approved and provisioned as an active Field Engineer.`,
+          409
+        );
+      }
+
+      const profUpdates = {
+        role: ROLES.ENGINEER,
+        account_status: 'active',
+        ...(department_id ? { department_id } : {}),
+        ...(assigned_jurisdiction || appRow.service_area
+          ? { locality: assigned_jurisdiction || appRow.service_area }
+          : {}),
+      };
+
       const { error: roleErr } = await supabaseAdmin
         .from('profiles')
-        .update({ role: ROLES.ENGINEER, account_status: 'active' })
+        .update(profUpdates)
         .eq('id', appRow.user_id);
 
       if (roleErr) throw mapDbError(roleErr, 'Could not provision engineer role on user profile.');
@@ -333,7 +433,12 @@ router.patch(
         action: 'FIELD_ENGINEER_APPLICATION_APPROVED',
         entityType: 'field_engineer_application',
         entityId: appRow.id,
-        newValue: { user_id: appRow.user_id, assigned_role: ROLES.ENGINEER, status: 'APPROVED' },
+        newValue: {
+          user_id: appRow.user_id,
+          assigned_role: ROLES.ENGINEER,
+          department_id: department_id || null,
+          status: 'APPROVED',
+        },
         reason: feedback || null,
       });
 

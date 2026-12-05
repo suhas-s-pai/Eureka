@@ -249,3 +249,30 @@ export async function userBelongsToTeam(db, userId, teamId) {
   ]);
   return Boolean(member || team?.leader_id === userId);
 }
+
+const WORK_ORDER_TRANSITIONS = {
+  awaiting_approval: ['work_order_created', 'assigned', 'cancelled', 'rejected'],
+  work_order_created: ['assigned', 'in_progress', 'cancelled'],
+  assigned: ['in_progress', 'reopened', 'cancelled'],
+  in_progress: ['awaiting_government_approval', 'awaiting_repair_verification', 'repair_completed', 'reopened', 'cancelled'],
+  awaiting_government_approval: ['approved', 'resolved', 'rejected', 'reopened', 'in_progress'],
+  awaiting_repair_verification: ['approved', 'resolved', 'rejected', 'reopened', 'in_progress'],
+  repair_completed: ['approved', 'resolved', 'rejected', 'reopened'],
+  rejected: ['in_progress', 'reopened', 'assigned', 'awaiting_government_approval', 'awaiting_repair_verification'],
+  reopened: ['assigned', 'in_progress', 'awaiting_government_approval', 'awaiting_repair_verification', 'cancelled'],
+  approved: ['resolved'],
+  resolved: [],
+  cancelled: [],
+};
+
+export function validateWorkOrderTransition(currentStatus, nextStatus) {
+  if (!currentStatus || currentStatus === nextStatus) return true;
+  const allowed = WORK_ORDER_TRANSITIONS[currentStatus] || [];
+  if (!allowed.includes(nextStatus)) {
+    throw new AppError(
+      `Invalid work-order status transition from "${currentStatus}" to "${nextStatus}".`,
+      400
+    );
+  }
+  return true;
+}

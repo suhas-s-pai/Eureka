@@ -141,6 +141,11 @@ export const overridePrioritySchema = z.object({
   reason: z.string().min(10, 'Mandatory override reason must be at least 10 characters').max(1000),
 });
 
+export const emergencyEscalationSchema = z.object({
+  action: z.enum(['escalate', 'acknowledge', 'clear']),
+  reason: z.string().min(5, 'Reason must be at least 5 characters').max(1000),
+});
+
 export const createWorkOrderSchema = z.object({
   master_issue_id: z.string().uuid(),
   department_id: z.string().uuid().optional().nullable(),
