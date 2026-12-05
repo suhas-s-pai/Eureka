@@ -1,6 +1,15 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { supabase, isSupabaseConfigured } from '../services/supabase';
 import api from '../services/api';
+import {
+  attachPushBridgeListeners,
+  unregisterFcmTokenOnLogout,
+} from '../services/fcmBridgeService';
+import {
+  getPendingOnboardingLocations,
+  batchCreateFrequentLocations,
+  clearPendingOnboardingLocations,
+} from '../services/frequentLocationsService';
 
 const AuthContext = createContext(null);
 
@@ -42,6 +51,14 @@ export function AuthProvider({ children }) {
         setTeamApplication(data.data.team_application || null);
         setEngineerApplication(data.data.engineer_application || null);
         setApprovedTeam(data.data.approved_team || null);
+        if (data.data.profile?.id) {
+          const pendingPlaces = getPendingOnboardingLocations();
+          if (pendingPlaces.length > 0) {
+            batchCreateFrequentLocations(pendingPlaces)
+              .then(() => clearPendingOnboardingLocations())
+              .catch(() => { /* Retry cleanly next login */ });
+          }
+        }
         return { data: data.data, error: null };
       } catch (err) {
         setProfile(null);
@@ -92,6 +109,13 @@ export function AuthProvider({ children }) {
     return () => subscription.unsubscribe();
   }, [loadBackendProfile]);
 
+  useEffect(() => {
+    if (!profile?.id) return undefined;
+    return attachPushBridgeListeners({
+      userId: profile.id,
+    });
+  }, [profile?.id]);
+
   const signIn = async (email, password) => {
     if (!supabase) throw new Error('Supabase is not configured in client/.env');
     const { data, error } = await supabase.auth.signInWithPassword({ email, password });
@@ -138,6 +162,7 @@ export function AuthProvider({ children }) {
   };
 
   const signOut = async () => {
+    await unregisterFcmTokenOnLogout();
     if (supabase) await supabase.auth.signOut();
     setUser(null);
     setProfile(null);

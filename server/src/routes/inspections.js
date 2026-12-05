@@ -3,16 +3,23 @@ import multer from 'multer';
 import { v4 as uuidv4 } from 'uuid';
 import { authenticate, authorize, OFFICIAL_ROLES, ROLES } from '../middleware/auth.js';
 import { supabaseAdmin, createUserClient } from '../config/supabase.js';
-import { inspectionSchema, inspectionDecisionSchema } from '../validators/schemas.js';
+import {
+  inspectionSchema,
+  inspectionDecisionSchema,
+  teamLeaderWorkersSchema,
+  teamLeaderProgressSchema,
+} from '../validators/schemas.js';
 import { sendSuccess, AppError } from '../utils/apiResponse.js';
 import { assessMasterIssueRisk } from '../services/intelligenceEngine.js';
 import { logAudit } from '../services/auditService.js';
 import {
   checkAndHandleActiveAssignments,
+  releaseAssignmentCapacitySafe,
   syncLinkedReportsStatus,
   notifyLinkedCitizens,
   notifyTeamMembers,
 } from '../services/workflowGuards.js';
+import { createAndDispatchNotification } from '../services/notificationService.js';
 
 const router = express.Router();
 
@@ -162,7 +169,7 @@ router.get('/', authenticate, authorize(...OFFICIAL_ROLES), async (req, res, nex
   }
 });
 
-// List Field Verification Requests (Engineer sees ONLY own; Admin/Officer sees all)
+// List Field Verification Requests (Engineer sees ONLY own; Team Leader sees ONLY own team tasks; Admin/Officer sees all)
 router.get('/requests', authenticate, authorize(...OFFICIAL_ROLES), async (req, res, next) => {
   try {
     const db = req.dbClient || supabaseAdmin;
@@ -171,20 +178,58 @@ router.get('/requests', authenticate, authorize(...OFFICIAL_ROLES), async (req, 
       .select(`
         *,
         master_issue:master_issues(
-          id, issue_code, title, description, locality, address, latitude, longitude, status, priority_level, first_reported_at,
+          id, issue_code, title, description, locality, address, ward, latitude, longitude, status, priority_level, first_reported_at,
+          department:departments(id, name, code),
+          jurisdiction:jurisdictions(id, name, authority_name),
           category:issue_categories(id, name, slug),
           media:report_media(id, public_url, media_type)
         ),
         engineer:profiles!field_verification_requests_engineer_id_fkey(id, full_name, email, account_status),
+        team_leader:profiles!field_verification_requests_team_leader_id_fkey(id, full_name, email, account_status),
+        team:maintenance_teams!field_verification_requests_team_id_fkey(id, name, team_type, service_area, base_locality),
         inspection:inspections!field_verification_requests_inspection_id_fkey(*)
       `)
       .order('created_at', { ascending: false });
 
     if ([ROLES.FIELD_INSPECTOR, ROLES.ENGINEER].includes(req.profile.role)) {
       query = query.eq('engineer_id', req.profile.id);
+    } else if ([ROLES.CONTRACTOR, ROLES.MAINTENANCE_SUPERVISOR].includes(req.profile.role)) {
+      if (typeof query.or === 'function') {
+        query = query.or(
+          `team_leader_id.eq.${req.profile.id},assigned_worker_ids.cs.{${req.profile.id}}`
+        );
+      }
     }
 
-    const { data, error } = await query;
+    let { data, error } = await query;
+
+    // Fallback query if migration 014 foreign keys aren't in schema cache yet
+    if (error && ['42703', 'PGRST200', 'PGRST204'].includes(error.code)) {
+      let fbQuery = db
+        .from('field_verification_requests')
+        .select(`
+          *,
+          master_issue:master_issues(
+            id, issue_code, title, description, locality, address, latitude, longitude, status, priority_level, first_reported_at,
+            category:issue_categories(id, name, slug),
+            media:report_media(id, public_url, media_type)
+          ),
+          engineer:profiles!field_verification_requests_engineer_id_fkey(id, full_name, email, account_status),
+          inspection:inspections!field_verification_requests_inspection_id_fkey(*)
+        `)
+        .order('created_at', { ascending: false });
+
+      if ([ROLES.FIELD_INSPECTOR, ROLES.ENGINEER].includes(req.profile.role)) {
+        fbQuery = fbQuery.eq('engineer_id', req.profile.id);
+      } else if ([ROLES.CONTRACTOR, ROLES.MAINTENANCE_SUPERVISOR].includes(req.profile.role)) {
+        fbQuery = fbQuery.eq('team_leader_id', req.profile.id);
+      }
+
+      const retry = await fbQuery;
+      data = retry.data;
+      error = retry.error;
+    }
+
     if (error && isMissingSchemaError(error)) {
       return sendSuccess(res, 'Field verification requests schema not yet initialized', {
         requests: [],
@@ -193,6 +238,16 @@ router.get('/requests', authenticate, authorize(...OFFICIAL_ROLES), async (req, 
       });
     }
     if (error) throw error;
+
+    // Enforce defense-in-depth authorization scope for crew workers & team leaders (also covers mock/fallback drivers)
+    if ([ROLES.CONTRACTOR, ROLES.MAINTENANCE_SUPERVISOR].includes(req.profile.role)) {
+      const uid = req.profile.id;
+      data = (data || []).filter(
+        (t) =>
+          t.team_leader_id === uid ||
+          (Array.isArray(t.assigned_worker_ids) && t.assigned_worker_ids.includes(uid))
+      );
+    }
     return sendSuccess(res, 'Verification requests retrieved', {
       requests: data || [],
       schema_ready: true,
@@ -286,7 +341,7 @@ router.post(
         .update(issueUpdatePayload)
         .eq('id', master_issue_id);
 
-      if (updErr && (updErr.code === '23514' || updErr.code === '42703')) {
+      if (updErr && ['23514', '42703', 'PGRST204'].includes(updErr.code)) {
         await supabaseAdmin
           .from('master_issues')
           .update({ status: 'awaiting_verification' })
@@ -295,12 +350,13 @@ router.post(
 
       await syncLinkedReportsStatus(supabaseAdmin, master_issue_id, { status: nextIssueStatus });
 
-      await supabaseAdmin.from('notifications').insert({
+      await createAndDispatchNotification(supabaseAdmin, {
         user_id: engineer_id,
         title: `New Inspection Task Assigned (${reqRow.request_code || 'INS'})`,
         message: `You have been assigned to inspect ${issue.issue_code} (${issue.title}). Reason: ${reason}`,
         type: 'verification',
         related_issue_id: master_issue_id,
+        metadata: { action_url: '/engineer' },
       });
 
       await notifyLinkedCitizens(supabaseAdmin, master_issue_id, {
@@ -416,6 +472,10 @@ router.patch(
 
       if (error) throw error;
 
+      if (['rejected', 'cancelled'].includes(status)) {
+        await releaseAssignmentCapacitySafe(supabaseAdmin, task.id);
+      }
+
       await logAudit({
         user: req.profile,
         action: `VERIFICATION_REQUEST_${status.toUpperCase()}`,
@@ -476,12 +536,13 @@ router.post(
 
       if (error) throw error;
 
-      await supabaseAdmin.from('notifications').insert({
+      await createAndDispatchNotification(supabaseAdmin, {
         user_id: engineer_id,
         title: `Inspection Reassigned (${task.request_code || 'INS'})`,
         message: `You have been assigned this inspection task. Reason: ${String(reason).trim()}`,
         type: 'verification',
         related_issue_id: task.master_issue_id,
+        metadata: { action_url: '/engineer' },
       });
 
       await logAudit({
@@ -496,6 +557,181 @@ router.post(
       });
 
       return sendSuccess(res, `Verification request reassigned to ${eng.full_name}`, { request: updated });
+    } catch (err) {
+      return next(err);
+    }
+  }
+);
+
+// Team Leader manages assigned verification workers on an active verification task
+router.patch(
+  '/requests/:id/workers',
+  authenticate,
+  authorize(ROLES.CONTRACTOR, ROLES.MAINTENANCE_SUPERVISOR, ROLES.GOVERNMENT_ADMIN, ROLES.DEPARTMENT_OFFICER),
+  async (req, res, next) => {
+    try {
+      const parsed = teamLeaderWorkersSchema.parse(req.body);
+      const { data: task, error: fErr } = await supabaseAdmin
+        .from('field_verification_requests')
+        .select('*')
+        .eq('id', req.params.id)
+        .single();
+      if (fErr || !task) throw new AppError('Verification task not found', 404);
+
+      const isGov = [ROLES.GOVERNMENT_ADMIN, ROLES.DEPARTMENT_OFFICER].includes(req.profile.role);
+      if (!isGov && task.team_leader_id !== req.profile.id) {
+        throw new AppError('Access denied: only the assigned Team Leader can manage workers for this task.', 403);
+      }
+
+      if (task.team_id) {
+        const { data: members } = await supabaseAdmin
+          .from('team_members')
+          .select('user_id, status')
+          .eq('team_id', task.team_id);
+        const eligibleIds = new Set(
+          (members || [])
+            .filter((m) => !['committed', 'on_leave', 'blocked'].includes(m.status))
+            .map((m) => m.user_id)
+        );
+        const invalid = parsed.assigned_worker_ids.filter((wid) => !eligibleIds.has(wid));
+        if (invalid.length > 0) {
+          throw new AppError('One or more selected workers are unavailable or do not belong to the assigned team.', 400);
+        }
+      }
+
+      const requiredCount = Number(task.required_workers || 1);
+      if (parsed.assigned_worker_ids.length < requiredCount) {
+        throw new AppError(
+          `Cannot assign fewer than the required worker count (${requiredCount}).`,
+          400
+        );
+      }
+
+      const { data: updated, error: updErr } = await supabaseAdmin
+        .from('field_verification_requests')
+        .update({ assigned_worker_ids: parsed.assigned_worker_ids })
+        .eq('id', task.id)
+        .select('*')
+        .single();
+      if (updErr) throw updErr;
+
+      await logAudit({
+        user: req.profile,
+        action: 'TEAM_VERIFICATION_WORKERS_UPDATED',
+        entityType: 'field_verification_request',
+        entityId: task.id,
+        relatedIssueId: task.master_issue_id,
+        previousValue: { assigned_worker_ids: task.assigned_worker_ids || [] },
+        newValue: { assigned_worker_ids: parsed.assigned_worker_ids },
+        reason: parsed.notes || 'Team leader coordinated verification workers',
+      });
+
+      return sendSuccess(res, 'Verification workers updated', { request: updated });
+    } catch (err) {
+      return next(err);
+    }
+  }
+);
+
+// Team Leader updates verification progress & submits site findings/photos/GPS
+router.patch(
+  '/requests/:id/team-progress',
+  authenticate,
+  authorize(ROLES.CONTRACTOR, ROLES.MAINTENANCE_SUPERVISOR, ROLES.GOVERNMENT_ADMIN, ROLES.DEPARTMENT_OFFICER),
+  upload.array('images', 5),
+  async (req, res, next) => {
+    try {
+      const parsed = teamLeaderProgressSchema.parse(req.body);
+      const files = req.files || [];
+
+      const { data: task, error: fErr } = await supabaseAdmin
+        .from('field_verification_requests')
+        .select('*, master_issue:master_issues(id, issue_code, title)')
+        .eq('id', req.params.id)
+        .single();
+      if (fErr || !task) throw new AppError('Verification task not found', 404);
+
+      const isGov = [ROLES.GOVERNMENT_ADMIN, ROLES.DEPARTMENT_OFFICER].includes(req.profile.role);
+      if (!isGov && task.team_leader_id !== req.profile.id) {
+        throw new AppError('Access denied: only the assigned Team Leader can update verification progress.', 403);
+      }
+
+      const mediaUrls = Array.isArray(task.findings_media_urls) ? [...task.findings_media_urls] : [];
+      for (const file of files) {
+        const ext = file.originalname.split('.').pop() || 'jpg';
+        const storagePath = `verification-findings/${task.master_issue_id}/${uuidv4()}.${ext}`;
+        const { error: upErr } = await supabaseAdmin.storage
+          .from('kudla360-evidence')
+          .upload(storagePath, file.buffer, { contentType: file.mimetype, upsert: false });
+        if (!upErr) {
+          const { data: pub } = supabaseAdmin.storage.from('kudla360-evidence').getPublicUrl(storagePath);
+          mediaUrls.push(pub.publicUrl);
+        }
+      }
+
+      const isSubmitted = parsed.status === 'findings_submitted';
+      const now = new Date().toISOString();
+      const nextProgress = isSubmitted ? 100 : parsed.progress_percent ?? (parsed.status === 'in_progress' ? 50 : 20);
+
+      const { data: updated, error: updErr } = await supabaseAdmin
+        .from('field_verification_requests')
+        .update({
+          status: parsed.status,
+          progress_percent: nextProgress,
+          started_at: task.started_at || now,
+          findings_summary: parsed.findings_summary,
+          findings_media_urls: mediaUrls,
+          findings_latitude: parsed.latitude ?? task.findings_latitude ?? null,
+          findings_longitude: parsed.longitude ?? task.findings_longitude ?? null,
+          findings_gps_accuracy: parsed.gps_accuracy_meters ?? task.findings_gps_accuracy ?? null,
+          ...(isSubmitted ? { findings_submitted_at: now, findings_submitted_by: req.profile.id, submitted_at: now } : {}),
+        })
+        .eq('id', task.id)
+        .select('*')
+        .single();
+      if (updErr) throw updErr;
+
+      if (isSubmitted) {
+        await releaseAssignmentCapacitySafe(supabaseAdmin, task.id);
+        await supabaseAdmin
+          .from('master_issues')
+          .update({ status: 'inspection_submitted' })
+          .eq('id', task.master_issue_id);
+        await syncLinkedReportsStatus(supabaseAdmin, task.master_issue_id, { status: 'inspection_submitted' });
+
+        const { data: admins } = await supabaseAdmin
+          .from('profiles')
+          .select('id')
+          .in('role', [ROLES.GOVERNMENT_ADMIN, ROLES.DEPARTMENT_OFFICER])
+          .eq('account_status', 'active');
+        for (const adm of admins || []) {
+          await createAndDispatchNotification(supabaseAdmin, {
+            user_id: adm.id,
+            title: `Verification Findings Submitted (${task.master_issue?.issue_code || 'Issue'})`,
+            message: `Team Leader ${req.profile.full_name} submitted verification findings: ${parsed.findings_summary}`,
+            type: 'verification',
+            related_issue_id: task.master_issue_id,
+            metadata: { action_url: `/gov/issues?issue=${task.master_issue_id}`, assignment_id: task.id },
+          });
+        }
+      }
+
+      await logAudit({
+        user: req.profile,
+        action: isSubmitted ? 'TEAM_VERIFICATION_FINDINGS_SUBMITTED' : 'TEAM_VERIFICATION_PROGRESS_UPDATED',
+        entityType: 'field_verification_request',
+        entityId: task.id,
+        relatedIssueId: task.master_issue_id,
+        previousValue: { status: task.status, progress_percent: task.progress_percent },
+        newValue: { status: parsed.status, progress_percent: nextProgress, photos_count: mediaUrls.length },
+        reason: parsed.findings_summary,
+      });
+
+      return sendSuccess(
+        res,
+        isSubmitted ? 'Verification findings submitted for government review' : 'Verification progress updated',
+        { request: updated }
+      );
     } catch (err) {
       return next(err);
     }
@@ -659,12 +895,13 @@ router.post(
         .eq('account_status', 'active');
 
       for (const adm of admins || []) {
-        await supabaseAdmin.from('notifications').insert({
+        await createAndDispatchNotification(supabaseAdmin, {
           user_id: adm.id,
           title: `Inspection Report Submitted (${issue.issue_code})`,
           message: `${req.profile.full_name} submitted inspection findings (${outcome.replace(/_/g, ' ')}). Pending Government Verification.`,
           type: 'verification',
           related_issue_id: parsed.master_issue_id,
+          metadata: { action_url: '/gov/inspections' },
         });
       }
 
@@ -753,6 +990,9 @@ router.patch(
 
       if (inspection.verification_request_id) {
         try {
+          if (isApproved || action === 'reject') {
+            await releaseAssignmentCapacitySafe(supabaseAdmin, inspection.verification_request_id);
+          }
           await supabaseAdmin
             .from('field_verification_requests')
             .update({
@@ -788,7 +1028,7 @@ router.patch(
           .eq('id', inspection.master_issue_id);
       }
 
-      await supabaseAdmin.from('notifications').insert({
+      await createAndDispatchNotification(supabaseAdmin, {
         user_id: inspection.inspector_id,
         title: isApproved
           ? 'Inspection Report Approved'
@@ -800,6 +1040,7 @@ router.patch(
           : reasonText,
         type: 'verification',
         related_issue_id: inspection.master_issue_id,
+        metadata: { action_url: '/engineer' },
       });
 
       await logAudit({

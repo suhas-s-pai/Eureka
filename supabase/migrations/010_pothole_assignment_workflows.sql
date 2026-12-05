@@ -20,6 +20,7 @@ ALTER TABLE public.master_issues
     ADD CONSTRAINT master_issues_status_check CHECK (
         status IN (
             'report_submitted',
+            'community_verification',
             'under_analysis',
             'awaiting_verification',
             'verified',
@@ -46,7 +47,9 @@ ALTER TABLE public.master_issues
     ADD CONSTRAINT master_issues_verification_status_check CHECK (
         verification_status IN (
             'unverified',
+            'community_verification',
             'community_supported',
+            'community_verified',
             'urgent_verification_needed',
             'official_verified',
             'field_verified',
@@ -162,6 +165,7 @@ CREATE TABLE IF NOT EXISTS public.repair_requests (
 CREATE INDEX IF NOT EXISTS idx_repair_requests_issue ON public.repair_requests (master_issue_id, status);
 CREATE INDEX IF NOT EXISTS idx_repair_requests_team ON public.repair_requests (team_id, status);
 
+DROP TRIGGER IF EXISTS trg_repair_requests_updated_at ON public.repair_requests;
 CREATE TRIGGER trg_repair_requests_updated_at
     BEFORE UPDATE ON public.repair_requests
     FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();

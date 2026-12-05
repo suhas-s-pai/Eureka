@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { ThumbsUp, Flag, Filter } from 'lucide-react';
 import CitizenShell from './CitizenShell';
 import MapPicker from '../../components/MapPicker';
@@ -7,6 +8,8 @@ import { useToast } from '../../contexts/ToastContext';
 import { PriorityBadge, StatusBadge, DemoBadge } from '../../components/StatusBadge';
 
 export default function NearbyIssuesPage({ WrapperComponent = CitizenShell }) {
+  const [searchParams] = useSearchParams();
+  const deepIssueId = searchParams.get('issue');
   const toast = useToast();
   const [issues, setIssues] = useState([]);
   const [categories, setCategories] = useState([]);
@@ -37,6 +40,21 @@ export default function NearbyIssuesPage({ WrapperComponent = CitizenShell }) {
   useEffect(() => {
     loadIssues();
   }, [filters]);
+
+  useEffect(() => {
+    if (!deepIssueId) return;
+    const match = issues.find((i) => i.id === deepIssueId);
+    if (match) {
+      setSelectedIssue(match);
+    } else {
+      api
+        .get(`/issues/${deepIssueId}`)
+        .then((res) => {
+          if (res.data?.data?.issue) setSelectedIssue(res.data.data.issue);
+        })
+        .catch(() => {});
+    }
+  }, [deepIssueId, issues]);
 
   const handleVote = async (issueId, voteType) => {
     if (voteType === 'flag' && !flagReason.trim()) {

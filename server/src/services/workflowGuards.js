@@ -1,4 +1,5 @@
 import { AppError } from '../utils/apiResponse.js';
+import { createAndDispatchNotification } from './notificationService.js';
 
 export const ACTIVE_REPAIR_REQUEST_STATUSES = [
   'pending_team_response',
@@ -11,8 +12,10 @@ export const ACTIVE_REPAIR_REQUEST_STATUSES = [
 export const ACTIVE_VERIFICATION_REQUEST_STATUSES = [
   'pending',
   'assigned',
+  'accepted',
   'in_progress',
   'in_review',
+  'findings_submitted',
   'report_submitted',
 ];
 
@@ -101,12 +104,103 @@ export function evaluateDuplicateAssignment({
   return { hasConflicts: true, conflicts };
 }
 
-export async function checkAndHandleActiveAssignments({
-  db,
-  masterIssueId,
-  allowReassignment = false,
-  reassignmentReason = '',
-}) {
+export async function releaseAssignmentCapacitySafe(db, requestId) {
+  if (!db || !requestId) return { released: false, rpcUsed: false };
+
+  if (typeof db.rpc === 'function') {
+    try {
+      const { data, error } = await db.rpc('release_staff_assignment_capacity_atomic', {
+        p_request_id: requestId,
+      });
+      if (!error) {
+        const row = Array.isArray(data) ? data[0] : data;
+        return { released: Boolean(row?.released), rpcUsed: true };
+      }
+      if (!['42883', 'PGRST202', '42P01'].includes(error.code)) {
+        throw error;
+      }
+    } catch (err) {
+      if (!['42883', 'PGRST202', '42P01'].includes(err?.code)) {
+        throw err;
+      }
+    }
+  }
+
+  // Fallback idempotent release when migration 014 RPC is unavailable (or in mock DBs)
+  let reqRow = null;
+  try {
+    const { data } = await db
+      .from('field_verification_requests')
+      .select('id, engineer_id, team_leader_id, team_id, assigned_worker_ids, capacity_reserved, capacity_released_at')
+      .eq('id', requestId)
+      .maybeSingle();
+    reqRow = data;
+  } catch {
+    return { released: false, rpcUsed: false };
+  }
+
+  if (!reqRow || reqRow.capacity_reserved !== true || reqRow.capacity_released_at) {
+    return { released: false, rpcUsed: false };
+  }
+
+  const now = new Date().toISOString();
+  const { data: claimed, error: claimErr } = await db
+    .from('field_verification_requests')
+    .update({ capacity_reserved: false, capacity_released_at: now })
+    .eq('id', requestId)
+    .eq('capacity_reserved', true)
+    .select('id')
+    .maybeSingle();
+
+  if (claimErr && !['42703', 'PGRST204'].includes(claimErr.code)) {
+    throw claimErr;
+  }
+  if (!claimed && !claimErr) {
+    return { released: false, rpcUsed: false };
+  }
+
+  const staffId = reqRow.team_leader_id || reqRow.engineer_id;
+  if (staffId) {
+    const { data: pRow } = await db
+      .from('profiles')
+      .select('id, active_assignments_count')
+      .eq('id', staffId)
+      .maybeSingle();
+    if (pRow) {
+      await db
+        .from('profiles')
+        .update({ active_assignments_count: Math.max(0, Number(pRow.active_assignments_count || 0) - 1) })
+        .eq('id', staffId);
+    }
+  }
+
+  if (reqRow.team_id) {
+    const { data: tRow } = await db
+      .from('maintenance_teams')
+      .select('id, active_jobs_count')
+      .eq('id', reqRow.team_id)
+      .maybeSingle();
+    if (tRow) {
+      await db
+        .from('maintenance_teams')
+        .update({ active_jobs_count: Math.max(0, Number(tRow.active_jobs_count || 0) - 1) })
+        .eq('id', reqRow.team_id);
+    }
+
+    if (Array.isArray(reqRow.assigned_worker_ids) && reqRow.assigned_worker_ids.length > 0) {
+      await db
+        .from('team_members')
+        .update({ status: 'active' })
+        .eq('team_id', reqRow.team_id)
+        .in('user_id', reqRow.assigned_worker_ids)
+        .eq('status', 'committed');
+    }
+  }
+
+  return { released: true, rpcUsed: false };
+}
+
+export async function inspectActiveAssignments(db, masterIssueId) {
   let activeRepairRequests = [];
   try {
     const { data } = await db
@@ -131,10 +225,26 @@ export async function checkAndHandleActiveAssignments({
     .eq('master_issue_id', masterIssueId)
     .in('status', ACTIVE_WORK_ORDER_STATUSES);
 
-  const result = evaluateDuplicateAssignment({
+  return {
     activeRepairRequests,
     activeVerificationRequests: activeVerificationRequests || [],
     activeWorkOrders: activeWorkOrders || [],
+  };
+}
+
+export async function checkAndHandleActiveAssignments({
+  db,
+  masterIssueId,
+  allowReassignment = false,
+  reassignmentReason = '',
+}) {
+  const { activeRepairRequests, activeVerificationRequests, activeWorkOrders } =
+    await inspectActiveAssignments(db, masterIssueId);
+
+  const result = evaluateDuplicateAssignment({
+    activeRepairRequests,
+    activeVerificationRequests,
+    activeWorkOrders,
     allowReassignment,
     reassignmentReason,
   });
@@ -146,7 +256,10 @@ export async function checkAndHandleActiveAssignments({
         .update({ status: 'cancelled', quotation_review_notes: `Superseded: ${reassignmentReason.trim()}` })
         .in('id', activeRepairRequests.map((r) => r.id));
     }
-    if ((activeVerificationRequests || []).length > 0) {
+    if (activeVerificationRequests.length > 0) {
+      for (const v of activeVerificationRequests) {
+        await releaseAssignmentCapacitySafe(db, v.id);
+      }
       await db
         .from('field_verification_requests')
         .update({ status: 'cancelled', government_decision_reason: `Superseded: ${reassignmentReason.trim()}` })
@@ -178,14 +291,14 @@ export async function notifyLinkedCitizens(db, masterIssueId, { title, message, 
     for (const rpt of linkedReports || []) {
       if (!rpt.reporter_id || seen.has(rpt.reporter_id)) continue;
       seen.add(rpt.reporter_id);
-      await db.from('notifications').insert({
+      await createAndDispatchNotification(db, {
         user_id: rpt.reporter_id,
         title,
         message,
         type,
         related_issue_id: masterIssueId,
         related_report_id: rpt.id,
-        metadata,
+        metadata: metadata && Object.keys(metadata).length > 0 ? metadata : { action_url: '/citizen/my-reports' },
       });
     }
   } catch (err) {
@@ -193,7 +306,7 @@ export async function notifyLinkedCitizens(db, masterIssueId, { title, message, 
   }
 }
 
-export async function notifyRoleUsers(db, roles, { title, message, type = 'info', relatedIssueId = null }) {
+export async function notifyRoleUsers(db, roles, { title, message, type = 'info', relatedIssueId = null, metadata = null }) {
   if (!db || !roles?.length) return;
   try {
     const { data: users } = await db
@@ -203,12 +316,13 @@ export async function notifyRoleUsers(db, roles, { title, message, type = 'info'
       .eq('account_status', 'active');
 
     for (const u of users || []) {
-      await db.from('notifications').insert({
+      await createAndDispatchNotification(db, {
         user_id: u.id,
         title,
         message,
         type,
         related_issue_id: relatedIssueId,
+        metadata,
       });
     }
   } catch (err) {
@@ -216,7 +330,7 @@ export async function notifyRoleUsers(db, roles, { title, message, type = 'info'
   }
 }
 
-export async function notifyTeamMembers(db, teamId, { title, message, type = 'repair', relatedIssueId = null }) {
+export async function notifyTeamMembers(db, teamId, { title, message, type = 'repair', relatedIssueId = null, metadata = null }) {
   if (!db || !teamId) return;
   try {
     const [{ data: members }, { data: team }] = await Promise.all([
@@ -228,12 +342,13 @@ export async function notifyTeamMembers(db, teamId, { title, message, type = 're
     if (team?.leader_id) userIds.add(team.leader_id);
 
     for (const uid of userIds) {
-      await db.from('notifications').insert({
+      await createAndDispatchNotification(db, {
         user_id: uid,
         title,
         message,
         type,
         related_issue_id: relatedIssueId,
+        metadata,
       });
     }
   } catch (err) {

@@ -423,6 +423,11 @@ export default function FieldEngineerPortal() {
                         </div>
 
                         <div className="rounded-lg border border-emerald-800/60 bg-[#071c12] p-3 text-xs text-emerald-100/90">
+                          {task.assignment_kind === 'additional_info' && (
+                            <p className="mb-1.5 rounded bg-amber-500/20 px-2 py-1 font-semibold text-amber-200">
+                              Additional Info Requested: {task.requested_info_details || task.reason}
+                            </p>
+                          )}
                           <p>
                             <strong>Citizen Description:</strong> {issue.description}
                           </p>

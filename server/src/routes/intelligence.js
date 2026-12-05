@@ -9,6 +9,7 @@ import {
   generateRepairSchedulePlan,
 } from '../services/intelligenceEngine.js';
 import { logAudit } from '../services/auditService.js';
+import { createAndDispatchNotification } from '../services/notificationService.js';
 
 const router = express.Router();
 
@@ -242,12 +243,13 @@ router.post(
           .in('role', [ROLES.GOVERNMENT_ADMIN, ROLES.DEPARTMENT_OFFICER])
           .eq('account_status', 'active');
         for (const adm of admins || []) {
-          await supabaseAdmin.from('notifications').insert({
+          await createAndDispatchNotification(supabaseAdmin, {
             user_id: adm.id,
             title: `Manual Emergency Escalation: ${issue.issue_code}`,
             message: `${req.profile.full_name} escalated ${issue.issue_code}: ${parsed.reason.trim()}`,
             type: 'emergency',
             related_issue_id: issueId,
+            metadata: { action_url: '/gov/intelligence' },
           });
         }
       }

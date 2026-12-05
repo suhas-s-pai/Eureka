@@ -422,6 +422,14 @@ export default function CitizenDashboard() {
                         </button>
                       </div>
                       <p className="mt-1 text-emerald-100/85">{n.message}</p>
+                      {n.metadata?.action_url && (
+                        <Link
+                          to={n.metadata.action_url}
+                          className="mt-1.5 inline-block text-[11px] font-semibold text-emerald-400 hover:underline"
+                        >
+                          Open Issue Details →
+                        </Link>
+                      )}
                       {n.metadata?.completion_photo_url && (
                         <img
                           src={n.metadata.completion_photo_url}

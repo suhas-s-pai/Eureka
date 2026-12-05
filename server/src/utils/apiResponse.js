@@ -6,11 +6,15 @@ export function sendSuccess(res, message, data = {}, statusCode = 200) {
   });
 }
 
-export function sendError(res, message, statusCode = 400, details = null) {
+export function sendError(res, message, statusCode = 400, details = null, requestId = null) {
   const payload = {
     success: false,
     message,
   };
+  const resolvedRequestId = requestId || res?.req?.requestId || null;
+  if (resolvedRequestId && statusCode >= 500) {
+    payload.request_id = resolvedRequestId;
+  }
   if (details) {
     payload.details = details;
   }
@@ -18,9 +22,10 @@ export function sendError(res, message, statusCode = 400, details = null) {
 }
 
 export class AppError extends Error {
-  constructor(message, statusCode = 400, details = null) {
+  constructor(message, statusCode = 400, details = null, dbOperation = null) {
     super(message);
     this.statusCode = statusCode;
     this.details = details;
+    this.dbOperation = dbOperation;
   }
 }

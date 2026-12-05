@@ -27,6 +27,7 @@ import {
   ACTIVE_WORK_ORDER_STATUSES,
   ACTIVE_REPAIR_REQUEST_STATUSES,
 } from '../services/workflowGuards.js';
+import { createAndDispatchNotification, notifyFollowedLocationRepairUpdate } from '../services/notificationService.js';
 
 function isSchemaMismatch(err) {
   return ['42P01', 'PGRST205', 'PGRST200', '42703', 'PGRST204', '23514'].includes(err?.code);
@@ -93,7 +94,13 @@ async function uploadWorkPhoto(file, workOrderId, kind, userId, masterIssueId) {
 router.get('/resources/teams', authenticate, authorize(...OFFICIAL_ROLES), async (req, res, next) => {
   try {
     const { team_type, approved_only } = req.query;
-    let query = supabaseAdmin
+    const schemaWarnings = {
+      team_members_available: true,
+      repair_requests_available: true,
+      skills_available: true,
+    };
+
+    let { data, error } = await supabaseAdmin
       .from('maintenance_teams')
       .select(`
         *,
@@ -103,23 +110,155 @@ router.get('/resources/teams', authenticate, authorize(...OFFICIAL_ROLES), async
       `)
       .order('name', { ascending: true });
 
-    const { data, error } = await query;
-    if (error) throw error;
+    // PostgREST returns PGRST200/PGRST205 when team_members (migration 003) or FKs aren't in schema cache
+    if (error && isSchemaMismatch(error)) {
+      console.warn(
+        '[Resources][Teams] Primary join fallback triggered:',
+        JSON.stringify({
+          correlationId: req.requestId || null,
+          route: req.originalUrl,
+          operation: 'SELECT maintenance_teams + team_members',
+          code: error.code || null,
+          message: error.message || null,
+          details: error.details || null,
+          hint: error.hint || null,
+        })
+      );
 
-    // Fetch live active assignments and completed jobs per team
-    const [{ data: activeAssignments }, { data: repairReqs }] = await Promise.all([
+      const retryWithDept = await supabaseAdmin
+        .from('maintenance_teams')
+        .select('*, department:departments(id, name, code), skills:team_skills(*)')
+        .order('name', { ascending: true });
+
+      if (!retryWithDept.error) {
+        data = retryWithDept.data;
+        error = null;
+      } else if (isSchemaMismatch(retryWithDept.error)) {
+        schemaWarnings.skills_available = false;
+        const retryBase = await supabaseAdmin
+          .from('maintenance_teams')
+          .select('*, department:departments(id, name, code)')
+          .order('name', { ascending: true });
+
+        if (!retryBase.error) {
+          data = retryBase.data;
+          error = null;
+        } else if (isSchemaMismatch(retryBase.error)) {
+          const retryPlain = await supabaseAdmin
+            .from('maintenance_teams')
+            .select('*')
+            .order('name', { ascending: true });
+          if (retryPlain.error && isSchemaMismatch(retryPlain.error)) {
+            console.error(
+              '[Resources][Teams] Base maintenance_teams query failed:',
+              JSON.stringify({
+                correlationId: req.requestId || null,
+                route: req.originalUrl,
+                operation: 'SELECT maintenance_teams',
+                code: retryPlain.error.code || null,
+                message: retryPlain.error.message || null,
+                details: retryPlain.error.details || null,
+                hint: retryPlain.error.hint || null,
+              })
+            );
+            const appErr = new AppError(
+              `Maintenance teams schema is missing in database (${retryPlain.error.code}). Apply migrations 001, 003, and 004.`,
+              503,
+              { code: retryPlain.error.code },
+              'SELECT maintenance_teams'
+            );
+            appErr.pgDetails = retryPlain.error.details || null;
+            appErr.hint = retryPlain.error.hint || null;
+            throw appErr;
+          }
+          data = retryPlain.data;
+          error = retryPlain.error;
+        } else {
+          error = retryBase.error;
+        }
+      } else {
+        error = retryWithDept.error;
+      }
+
+      // Best-effort separate team_members lookup (preserves member profiles if team_members exists)
+      if (!error && Array.isArray(data)) {
+        let tmRes = await supabaseAdmin
+          .from('team_members')
+          .select('id, team_id, user_id, role_in_team, user:profiles(id, full_name, email, role, account_status)');
+        if (tmRes.error && isSchemaMismatch(tmRes.error)) {
+          tmRes = await supabaseAdmin
+            .from('team_members')
+            .select('id, team_id, user_id, role_in_team');
+        }
+        if (tmRes.error) {
+          schemaWarnings.team_members_available = false;
+          console.warn(
+            '[Resources][Teams] Secondary team_members lookup failed:',
+            JSON.stringify({
+              correlationId: req.requestId || null,
+              route: req.originalUrl,
+              operation: 'SELECT team_members',
+              code: tmRes.error.code || null,
+              message: tmRes.error.message || null,
+              details: tmRes.error.details || null,
+              hint: tmRes.error.hint || null,
+            })
+          );
+        } else {
+          const byTeam = {};
+          for (const m of tmRes.data || []) {
+            if (!byTeam[m.team_id]) byTeam[m.team_id] = [];
+            byTeam[m.team_id].push(m);
+          }
+          data = data.map((t) => ({ ...t, members: t.members || byTeam[t.id] || [] }));
+        }
+      } else {
+        schemaWarnings.team_members_available = false;
+      }
+    }
+
+    if (error) {
+      console.error(
+        '[Resources][Teams] Query failure:',
+        JSON.stringify({
+          correlationId: req.requestId || null,
+          route: req.originalUrl,
+          operation: 'SELECT maintenance_teams',
+          code: error.code || null,
+          message: error.message || null,
+          details: error.details || null,
+          hint: error.hint || null,
+        })
+      );
+      const appErr = new AppError(
+        `Failed to query maintenance teams (${error.code || 'DB_ERROR'}).`,
+        isSchemaMismatch(error) ? 503 : 500,
+        isSchemaMismatch(error) ? { code: error.code } : null,
+        'SELECT maintenance_teams'
+      );
+      appErr.pgDetails = error.details || null;
+      appErr.hint = error.hint || null;
+      throw appErr;
+    }
+
+    // Fetch live active assignments and completed jobs per team cleanly (never throw on optional tables)
+    const [woAssignRes, rrRes] = await Promise.all([
       supabaseAdmin
         .from('work_order_assignments')
         .select('team_id, work_order:work_orders(id, status)'),
       supabaseAdmin
         .from('repair_requests')
-        .select('team_id, status')
-        .then((r) => r)
-        .catch(() => ({ data: [] })),
+        .select('team_id, status'),
     ]);
 
+    const activeAssignments = woAssignRes?.error ? [] : woAssignRes?.data || [];
+    if (rrRes?.error) {
+      schemaWarnings.repair_requests_available = false;
+    }
+    const repairReqs = rrRes?.error ? [] : rrRes?.data || [];
+
     const statsByTeam = {};
-    for (const a of activeAssignments || []) {
+    for (const a of activeAssignments) {
       if (!a.team_id || !a.work_order) continue;
       if (!statsByTeam[a.team_id]) statsByTeam[a.team_id] = { activeWOs: 0, completedWOs: 0, activeRRs: 0 };
       if (ACTIVE_WORK_ORDER_STATUSES.includes(a.work_order.status)) {
@@ -129,7 +268,7 @@ router.get('/resources/teams', authenticate, authorize(...OFFICIAL_ROLES), async
       }
     }
 
-    for (const rr of repairReqs || []) {
+    for (const rr of repairReqs) {
       if (!rr.team_id) continue;
       if (!statsByTeam[rr.team_id]) statsByTeam[rr.team_id] = { activeWOs: 0, completedWOs: 0, activeRRs: 0 };
       if (ACTIVE_REPAIR_REQUEST_STATUSES.includes(rr.status)) {
@@ -145,6 +284,8 @@ router.get('/resources/teams', authenticate, authorize(...OFFICIAL_ROLES), async
       const completedTotal = Math.max(t.completed_jobs_count || 0, s.completedWOs);
       return {
         ...t,
+        members: t.members || [],
+        skills: t.skills || [],
         team_type: computedType,
         approval_status: computedApproval,
         expertise:
@@ -163,8 +304,13 @@ router.get('/resources/teams', authenticate, authorize(...OFFICIAL_ROLES), async
       enriched = enriched.filter((t) => t.approval_status === 'approved' && !t.is_suspended);
     }
 
-    return sendSuccess(res, 'Maintenance teams retrieved', { teams: enriched });
+    return sendSuccess(
+      res,
+      enriched.length === 0 ? 'No maintenance teams found' : 'Maintenance teams retrieved',
+      { teams: enriched, schema_warnings: schemaWarnings }
+    );
   } catch (err) {
+    console.error('[Resources][Teams] Unhandled error:', err?.message || err);
     return next(err);
   }
 });
@@ -669,6 +815,14 @@ router.post(
         type: 'repair',
       });
 
+      await notifyFollowedLocationRepairUpdate({
+        masterIssueId: rr.master_issue_id,
+        repairStatus: 'assigned',
+        workOrderCode: wo.work_order_code,
+        statusNote: `Repair team "${rr.team?.name || 'Assigned Team'}" scheduled.`,
+        actorUserId: req.profile.id,
+      });
+
       await logAudit({
         user: req.profile,
         action: 'REPAIR_QUOTATION_APPROVED_WORK_ORDER_CREATED',
@@ -974,6 +1128,14 @@ router.patch(
           .update({ status: nextStatus })
           .eq('id', wo.master_issue_id);
         await syncLinkedReportsStatus(supabaseAdmin, wo.master_issue_id, { status: nextStatus });
+
+        await notifyFollowedLocationRepairUpdate({
+          masterIssueId: wo.master_issue_id,
+          repairStatus: nextStatus,
+          workOrderCode: wo.work_order_code,
+          statusNote: reason ? String(reason).trim() : null,
+          actorUserId: req.profile.id,
+        });
       }
 
       if (nextStatus === 'assigned' && wo.assignments?.[0]?.team_id) {
@@ -1118,6 +1280,13 @@ router.post(
         .update({ status: 'in_progress' })
         .eq('id', wo.master_issue_id);
       await syncLinkedReportsStatus(supabaseAdmin, wo.master_issue_id, { status: 'in_progress' });
+
+      await notifyFollowedLocationRepairUpdate({
+        masterIssueId: wo.master_issue_id,
+        repairStatus: 'in_progress',
+        workOrderCode: wo.work_order_code,
+        actorUserId: req.profile.id,
+      });
 
       await logAudit({
         user: req.profile,
@@ -1385,6 +1554,14 @@ router.post(
         .eq('id', wo.master_issue_id);
       await syncLinkedReportsStatus(supabaseAdmin, wo.master_issue_id, { status: nextIssueStatus });
 
+      await notifyFollowedLocationRepairUpdate({
+        masterIssueId: wo.master_issue_id,
+        repairStatus: nextIssueStatus,
+        workOrderCode: wo.work_order_code,
+        statusNote: parsed.status_note || null,
+        actorUserId: req.profile.id,
+      });
+
       await logAudit({
         user: req.profile,
         action: newStatus === 'awaiting_government_approval' ? 'REPAIR_SUBMITTED_FOR_APPROVAL' : 'WORK_PROGRESS_UPDATED',
@@ -1473,6 +1650,14 @@ router.post(
 
       await syncLinkedReportsStatus(supabaseAdmin, wo.master_issue_id, { status: nextStatus });
 
+      await notifyFollowedLocationRepairUpdate({
+        masterIssueId: wo.master_issue_id,
+        repairStatus: nextStatus,
+        workOrderCode: wo.work_order_code,
+        statusNote: parsed.observations || null,
+        actorUserId: req.profile.id,
+      });
+
       if (isApproved) {
         const { data: woAssigns } = await supabaseAdmin
           .from('work_order_assignments')
@@ -1559,8 +1744,8 @@ router.post(
             }
           }
 
-          // Send citizen resolution notification with completion photo & reward details
-          await supabaseAdmin.from('notifications').insert({
+          // Send citizen resolution notification with completion photo, reward details, & FCM push
+          await createAndDispatchNotification(supabaseAdmin, {
             user_id: rpt.reporter_id,
             title: `Issue ${issue?.issue_code} Resolved & Verified!`,
             message: `Your reported issue "${issue?.title}" has been repaired and approved by the government.${
@@ -1575,18 +1760,20 @@ router.post(
               completion_photo_url: completionPhotoUrl,
               points_awarded: creditedForCitizen,
               observations: parsed.observations,
+              action_url: '/citizen/my-reports',
             },
           });
         }
       } else {
         // Notify assigned team/contractor of rejection
         if (wo.contractor_id) {
-          await supabaseAdmin.from('notifications').insert({
+          await createAndDispatchNotification(supabaseAdmin, {
             user_id: wo.contractor_id,
             title: `Work Order ${wo.work_order_code} Rejected — Action Needed`,
             message: `Government rejected completion: ${parsed.observations}`,
             type: 'repair',
             related_issue_id: wo.master_issue_id,
+            metadata: { action_url: '/worker' },
           });
         }
       }

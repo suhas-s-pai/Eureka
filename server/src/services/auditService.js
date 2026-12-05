@@ -16,7 +16,7 @@ export async function logAudit({
 }) {
   if (!supabaseAdmin) return;
   try {
-    await supabaseAdmin.from('audit_logs').insert({
+    const res = await supabaseAdmin.from('audit_logs').insert({
       user_id: user?.id || null,
       user_email: user?.email || 'system',
       user_role: user?.role || 'system',
@@ -29,7 +29,21 @@ export async function logAudit({
       reason,
       approval_info: approvalInfo,
     });
+    if (res?.error) {
+      console.warn(
+        '[AuditService] Audit insert failed:',
+        JSON.stringify({
+          operation: 'INSERT audit_logs',
+          action,
+          entityType,
+          code: res.error.code || null,
+          message: res.error.message || null,
+          details: res.error.details || null,
+          hint: res.error.hint || null,
+        })
+      );
+    }
   } catch (err) {
-    console.error('[AuditService] Failed to write audit log:', err.message);
+    console.error('[AuditService] Failed to write audit log:', err?.message || err);
   }
 }
