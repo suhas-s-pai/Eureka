@@ -15,6 +15,7 @@ import { ResponsiveContainer, PieChart, Pie, Cell, Tooltip } from 'recharts';
 import GovShell from './GovShell';
 import MapPicker from '../../components/MapPicker';
 import api from '../../services/api';
+import { useRealtime, useRealtimeRefresh } from '../../contexts/RealtimeContext';
 import { useToast } from '../../contexts/ToastContext';
 import { PriorityBadge, StatusBadge } from '../../components/StatusBadge';
 
@@ -22,6 +23,7 @@ const DONUT_COLORS = ['#ef4444', '#3b82f6', '#f59e0b', '#10b981', '#8b5cf6', '#e
 
 export default function GovDashboard() {
   const toast = useToast();
+  const { isConnected } = useRealtime();
   const [analytics, setAnalytics] = useState(null);
   const [issues, setIssues] = useState([]);
   const [teams, setTeams] = useState([]);
@@ -47,8 +49,8 @@ export default function GovDashboard() {
     instructions: '',
   });
 
-  const loadAll = () => {
-    setLoading(true);
+  const loadAll = (silent = false) => {
+    if (!silent) setLoading(true);
     Promise.all([
       api.get('/analytics/overview').catch(() => ({ data: { data: null } })),
       api.get('/issues?limit=50').catch(() => ({ data: { data: { issues: [] } } })),
@@ -61,10 +63,26 @@ export default function GovDashboard() {
         setTeams(tRes.data.data.teams || []);
         setEngineers(eRes.data.data.engineers || []);
       })
-      .finally(() => setLoading(false));
+      .finally(() => {
+        if (!silent) setLoading(false);
+      });
   };
 
-  useEffect(loadAll, []);
+  useEffect(() => {
+    loadAll(false);
+    if (!isConnected) {
+      const fallbackTimer = setInterval(() => loadAll(true), 45000);
+      return () => clearInterval(fallbackTimer);
+    }
+    return undefined;
+  }, [isConnected]);
+
+  useRealtimeRefresh(
+    ['master_issues', 'reports', 'community_verification_votes', 'work_orders', 'inspections', 'audit_logs'],
+    () => loadAll(true),
+    [],
+    { debounceMs: 300 }
+  );
 
   const s = analytics?.summary || {};
   const categoryDist = analytics?.category_distribution || [];
@@ -290,10 +308,13 @@ export default function GovDashboard() {
                           <div className="min-w-0">
                             <p className="truncate font-semibold text-white">{issue.title}</p>
                             <p className="text-[11px] text-emerald-200/70">
-                              {issue.locality || 'Mangalore'} • Risk {issue.risk_score}/100
+                              {issue.locality || 'Mangalore'} • Risk {issue.risk_score}/100 • Confirmations:{' '}
+                              <span className="font-semibold text-emerald-300">
+                                {Math.min(2, issue.community_approval_count ?? 0)}/2
+                              </span>
                               {issue.verification_status === 'community_verified' && (
                                 <span className="ml-1.5 text-emerald-400">
-                                  • Community Verified ({issue.community_approval_count || 0}✓ / {issue.community_rejection_count || 0}✗)
+                                  • Community Verified
                                 </span>
                               )}
                             </p>

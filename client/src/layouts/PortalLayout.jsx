@@ -15,8 +15,10 @@ import {
   ThumbsDown,
 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
+import { useRealtime, useRealtimeRefresh } from '../contexts/RealtimeContext';
 import { useToast } from '../contexts/ToastContext';
 import api from '../services/api';
+import { dedupeById } from '../utils/realtimeHelpers';
 
 export default function PortalLayout({ title, subtitle, navItems = [], badgeCounts = {}, children }) {
   const [sidebarOpen, setSidebarOpen] = useState(false);
@@ -29,6 +31,7 @@ export default function PortalLayout({ title, subtitle, navItems = [], badgeCoun
   const [votingIssueId, setVotingIssueId] = useState(null);
   const notifRef = useRef(null);
   const { profile, signOut } = useAuth();
+  const { connectionState, isConnected } = useRealtime();
   const location = useLocation();
   const navigate = useNavigate();
   const toast = useToast();
@@ -37,21 +40,31 @@ export default function PortalLayout({ title, subtitle, navItems = [], badgeCoun
     if (!profile?.id) return;
     api
       .get('/notifications')
-      .then((res) => setNotifications(res.data.data.notifications || []))
+      .then((res) => {
+        setNotifications(dedupeById(res.data.data.notifications || []));
+      })
       .catch(() => {});
 
     if (profile.role === 'citizen') {
       api
         .get('/community-verification/requests')
-        .then((res) => setVerificationRequests(res.data.data.requests || []))
+        .then((res) => setVerificationRequests(dedupeById(res.data.data.requests || [])))
         .catch(() => {});
     }
   };
 
+  useRealtimeRefresh(
+    ['notifications', 'community_verification_requests', 'master_issues', 'followed_locations'],
+    fetchNotifs,
+    [profile?.id, profile?.role],
+    { debounceMs: 250 }
+  );
+
   useEffect(() => {
     if (!profile?.id) return undefined;
     fetchNotifs();
-    const timer = setInterval(fetchNotifs, 30000);
+    // Fallback poll only when WebSocket Realtime is unavailable
+    const timer = !isConnected ? setInterval(fetchNotifs, 30000) : null;
     const onSync = () => fetchNotifs();
     const onPushSync = (evt) => {
       fetchNotifs();
@@ -66,11 +79,11 @@ export default function PortalLayout({ title, subtitle, navItems = [], badgeCoun
     window.addEventListener('kudla:community-verification-updated', onSync);
     window.addEventListener('kudla:notifications-updated', onPushSync);
     return () => {
-      clearInterval(timer);
+      if (timer) clearInterval(timer);
       window.removeEventListener('kudla:community-verification-updated', onSync);
       window.removeEventListener('kudla:notifications-updated', onPushSync);
     };
-  }, [profile?.id, profile?.role]);
+  }, [profile?.id, profile?.role, isConnected]);
 
   useEffect(() => {
     const onDocClick = (e) => {
@@ -283,6 +296,39 @@ export default function PortalLayout({ title, subtitle, navItems = [], badgeCoun
           </div>
 
           <div className="flex shrink-0 items-center gap-3">
+            {profile?.id && (
+              <span
+                title={
+                  connectionState === 'connected'
+                    ? 'Real-time updates active'
+                    : connectionState === 'reconnecting' || connectionState === 'connecting'
+                    ? 'Reconnecting real-time sync...'
+                    : 'Offline / fallback sync mode'
+                }
+                className={`hidden items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-medium sm:inline-flex ${
+                  connectionState === 'connected'
+                    ? 'border-emerald-700/70 bg-emerald-950/70 text-emerald-300'
+                    : connectionState === 'reconnecting' || connectionState === 'connecting'
+                    ? 'border-amber-600/70 bg-amber-950/60 text-amber-200'
+                    : 'border-rose-700/70 bg-rose-950/60 text-rose-200'
+                }`}
+              >
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    connectionState === 'connected'
+                      ? 'bg-emerald-400'
+                      : connectionState === 'reconnecting' || connectionState === 'connecting'
+                      ? 'animate-pulse bg-amber-400'
+                      : 'bg-rose-400'
+                  }`}
+                />
+                {connectionState === 'connected'
+                  ? 'Live'
+                  : connectionState === 'reconnecting' || connectionState === 'connecting'
+                  ? 'Syncing'
+                  : 'Offline'}
+              </span>
+            )}
             <div ref={notifRef} className="relative">
               <button
                 type="button"

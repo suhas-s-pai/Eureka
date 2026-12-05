@@ -95,7 +95,8 @@ export default function ComplaintDetailModal({ detail, onClose, onUpdated }) {
 
   // Reference data for assignment pickers
   const [teams, setTeams] = useState([]);
-  const [engineers, setEngineers] = useState([]);
+  const [departments, setDepartments] = useState([]);
+  const [selectedAssignmentDeptId, setSelectedAssignmentDeptId] = useState('');
   const [loadError, setLoadError] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
@@ -115,8 +116,10 @@ export default function ComplaintDetailModal({ detail, onClose, onUpdated }) {
   // Workflow B: Request Additional Information -> Field Engineer state
   const [selectedInfoEngineerId, setSelectedInfoEngineerId] = useState('');
   const [requestedInfoDetails, setRequestedInfoDetails] = useState('');
+  const [infoInstructions, setInfoInstructions] = useState('');
   const [infoDeadline, setInfoDeadline] = useState('');
   const [infoConfirmed, setInfoConfirmed] = useState(false);
+  const [infoReviewNotes, setInfoReviewNotes] = useState('');
 
   // Selected pothole resolution view: null | 'hire_repair_team' | 'field_engineer'
   const [activePathView, setActivePathView] = useState(null);
@@ -199,15 +202,21 @@ export default function ComplaintDetailModal({ detail, onClose, onUpdated }) {
     setInfoConfirmed(false);
     setAllowReassignStaff(false);
     setReassignStaffReason('');
+    const initialDeptId = issue?.department_id || issue?.category?.default_department_id || '';
+    setSelectedAssignmentDeptId(initialDeptId);
 
     setRecsLoading(true);
     setLoadError('');
     Promise.allSettled([
       api.get('/resources/teams'),
-      api.get('/admin/engineers'),
-      api.get(`/issues/${issue.id}/staff-recommendations`),
+      api.get('/reference/departments'),
+      api.get(
+        `/issues/${issue.id}/staff-recommendations${
+          initialDeptId ? `?department_id=${encodeURIComponent(initialDeptId)}` : ''
+        }`
+      ),
     ])
-      .then(([tRes, eRes, rRes]) => {
+      .then(([tRes, dRes, rRes]) => {
         const errs = [];
         if (tRes.status === 'fulfilled') {
           setTeams(tRes.value.data?.data?.teams || []);
@@ -215,11 +224,11 @@ export default function ComplaintDetailModal({ detail, onClose, onUpdated }) {
           setTeams([]);
           errs.push(`Teams: ${tRes.reason?.message || 'Failed to load teams'}`);
         }
-        if (eRes.status === 'fulfilled') {
-          setEngineers(eRes.value.data?.data?.engineers || []);
+        if (dRes.status === 'fulfilled') {
+          setDepartments(dRes.value.data?.data?.departments || []);
         } else {
-          setEngineers([]);
-          errs.push(`Engineers: ${eRes.reason?.message || 'Failed to load engineers'}`);
+          setDepartments([]);
+          errs.push(`Departments: ${dRes.reason?.message || 'Failed to load departments'}`);
         }
         if (rRes.status === 'fulfilled') {
           setStaffRecs(rRes.value.data?.data || null);
@@ -232,18 +241,34 @@ export default function ComplaintDetailModal({ detail, onClose, onUpdated }) {
       .finally(() => setRecsLoading(false));
   }, [detail?.issue?.id]);
 
-  const reloadStaffRecommendations = async (reqWorkers = null) => {
+  const reloadStaffRecommendations = async (
+    reqWorkers = requiredWorkersOverride,
+    deptId = selectedAssignmentDeptId
+  ) => {
     if (!issue?.id) return;
     setRecsLoading(true);
     try {
-      const q = reqWorkers ? `?required_workers=${encodeURIComponent(reqWorkers)}` : '';
-      const { data } = await api.get(`/issues/${issue.id}/staff-recommendations${q}`);
+      const params = new URLSearchParams();
+      if (reqWorkers) params.set('required_workers', String(reqWorkers));
+      if (deptId) params.set('department_id', String(deptId));
+      const qs = params.toString();
+      const { data } = await api.get(`/issues/${issue.id}/staff-recommendations${qs ? `?${qs}` : ''}`);
       setStaffRecs(data.data);
-    } catch {
-      // Keep prior state
+    } catch (err) {
+      toast.error(err.message || 'Could not refresh department staff recommendations');
     } finally {
       setRecsLoading(false);
     }
+  };
+
+  const handleAssignmentDepartmentChange = (nextDeptId) => {
+    setSelectedAssignmentDeptId(nextDeptId);
+    setSelectedLeaderKey('');
+    setSelectedInfoEngineerId('');
+    setSelectedEngineerId('');
+    setProceedConfirmed(false);
+    setInfoConfirmed(false);
+    reloadStaffRecommendations(requiredWorkersOverride, nextDeptId);
   };
 
   const handleProceedVerificationAssign = async (e, savePending = false) => {
@@ -259,6 +284,7 @@ export default function ComplaintDetailModal({ detail, onClose, onUpdated }) {
     setSubmitting(true);
     try {
       const { data } = await api.post(`/issues/${issue.id}/proceed-verification`, {
+        department_id: selectedAssignmentDeptId || undefined,
         team_id: teamId || undefined,
         team_leader_id: leaderId || undefined,
         required_workers: requiredWorkersOverride ? Number(requiredWorkersOverride) : undefined,
@@ -287,12 +313,20 @@ export default function ComplaintDetailModal({ detail, onClose, onUpdated }) {
     if (!savePending) {
       if (!selectedInfoEngineerId) return toast.error('Select an eligible Field Engineer first.');
       if (!infoConfirmed) return toast.error('Confirm the Field Engineer assignment before submitting.');
+      if (hasAnyActiveAssignment && !allowReassignStaff) {
+        return toast.error('An active assignment exists. Authorize reassignment explicitly to proceed.');
+      }
+      if (allowReassignStaff && reassignStaffReason.trim().length < 5) {
+        return toast.error('Provide an explicit reassignment reason (min 5 characters).');
+      }
     }
     setSubmitting(true);
     try {
       const { data } = await api.post(`/issues/${issue.id}/request-additional-info`, {
+        department_id: selectedAssignmentDeptId || undefined,
         engineer_id: selectedInfoEngineerId || undefined,
         requested_info_details: requestedInfoDetails.trim(),
+        instructions: infoInstructions.trim() || undefined,
         deadline: infoDeadline || undefined,
         allow_reassignment: allowReassignStaff,
         reassignment_reason: allowReassignStaff ? reassignStaffReason.trim() : undefined,
@@ -301,6 +335,35 @@ export default function ComplaintDetailModal({ detail, onClose, onUpdated }) {
       toast.success(data.message || 'Field Engineer assigned for additional information');
       setStep1Panel(null);
       setInfoConfirmed(false);
+      setInfoInstructions('');
+      setAllowReassignStaff(false);
+      setReassignStaffReason('');
+      await onUpdated(issue.id);
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleReviewFieldInspection = async (inspectionId, action) => {
+    if (['needs_info', 'reject'].includes(action) && infoReviewNotes.trim().length < 5) {
+      return toast.error('Please enter remarks or follow-up questions (min 5 characters).');
+    }
+    setSubmitting(true);
+    try {
+      await api.patch(`/inspections/${inspectionId}/review`, {
+        action,
+        reason: infoReviewNotes.trim() || undefined,
+      });
+      toast.success(
+        action === 'approve'
+          ? 'Field Engineer findings approved and complaint verified!'
+          : action === 'needs_info'
+          ? 'Follow-up information requested from Field Engineer.'
+          : 'Field Engineer report rejected.'
+      );
+      setInfoReviewNotes('');
       await onUpdated(issue.id);
     } catch (err) {
       toast.error(err.message);
@@ -317,7 +380,27 @@ export default function ComplaintDetailModal({ detail, onClose, onUpdated }) {
   const governmentCrews = teams.filter(
     (t) => t.team_type !== 'external' && t.approval_status !== 'suspended' && !t.is_suspended
   );
-  const eligibleEngineers = engineers.filter((e) => e.account_status === 'active');
+  const eligibleEngineers = staffRecs?.workflow_b_field_engineers?.eligible || [];
+  const ineligibleEngineers = staffRecs?.workflow_b_field_engineers?.ineligible || [];
+
+  const renderDepartmentSelector = (label = 'Assignment Department Filter') => (
+    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-800/60 bg-[#071c12] px-3 py-2">
+      <label className="text-[11px] font-semibold text-emerald-200">{label}:</label>
+      <select
+        aria-label={label}
+        className="input-field w-auto min-w-[220px] py-1 text-xs"
+        value={selectedAssignmentDeptId}
+        onChange={(e) => handleAssignmentDepartmentChange(e.target.value)}
+      >
+        <option value="">All / Issue Default Department</option>
+        {departments.map((d) => (
+          <option key={d.id} value={d.id}>
+            {d.name}
+          </option>
+        ))}
+      </select>
+    </div>
+  );
 
   const activeRepairReq = repairRequests.find((r) => ACTIVE_RR_STATUSES.includes(r.status));
   const latestRepairReq = repairRequests[0];
@@ -431,14 +514,15 @@ export default function ComplaintDetailModal({ detail, onClose, onUpdated }) {
       await api.post('/inspections/requests', {
         master_issue_id: issue.id,
         engineer_id: selectedEngineerId,
+        department_id: selectedAssignmentDeptId || undefined,
         reason: engReason.trim(),
         instructions: engInstructions.trim() || undefined,
         deadline: engDeadline || null,
-        execution_path: 'field_engineer',
+        execution_path: isPothole ? 'field_engineer' : undefined,
         allow_reassignment: allowReassignEng,
         reassignment_reason: allowReassignEng ? reassignReasonEng.trim() : undefined,
       });
-      toast.success('Field engineer assigned for on-site pothole inspection.');
+      toast.success('Field engineer assigned for on-site inspection.');
       setSelectedEngineerId('');
       setAllowReassignEng(false);
       setReassignReasonEng('');
@@ -533,8 +617,10 @@ export default function ComplaintDetailModal({ detail, onClose, onUpdated }) {
   };
 
   const distinctConfirmations = issue?.distinct_citizen_confirmations ?? 0;
+  const communityApprovals = issue?.community_approval_count ?? 0;
   const isEligibleForGovReview =
     Boolean(issue?.eligible_for_government_review) ||
+    communityApprovals >= 2 ||
     distinctConfirmations >= 2 ||
     (issue?.status && issue.status !== 'community_verification' && issue.status !== 'rejected_with_reason');
   const awaitingMinConfirmations =
@@ -618,7 +704,7 @@ export default function ComplaintDetailModal({ detail, onClose, onUpdated }) {
                   <strong>Citizen Submissions:</strong> {issue.report_count || linkedReports.length || 1}
                 </div>
                 <div>
-                  <strong>Distinct Confirmations:</strong> {distinctConfirmations}
+                  <strong>Community Confirmations:</strong> {Math.min(2, communityApprovals)} / 2 ({distinctConfirmations} distinct reporters)
                 </div>
               </div>
             </div>
@@ -801,7 +887,8 @@ export default function ComplaintDetailModal({ detail, onClose, onUpdated }) {
             {awaitingMinConfirmations && (
               <div className="mt-3 rounded-lg border border-amber-400/50 bg-amber-950/60 p-3 text-xs text-amber-100">
                 <strong>Awaiting Community Confirmation:</strong> This incident has{' '}
-                {distinctConfirmations} of 2 required distinct citizen confirmations ({issue.report_count || 1} total submission(s)). Viewing this report does not approve or forward it—at least 2 distinct citizens must confirm before government verification can proceed.
+                {Math.min(2, communityApprovals)}/2 community confirmations ({distinctConfirmations} distinct reporter(s),{' '}
+                {issue.report_count || 1} total submission(s)). Viewing this report does not approve or forward it—at least 2 distinct citizens must confirm before government verification can proceed.
               </div>
             )}
             <div className="mt-3 space-y-3">
@@ -893,6 +980,8 @@ export default function ComplaintDetailModal({ detail, onClose, onUpdated }) {
                       />
                     </div>
                   </div>
+
+                  {renderDepartmentSelector('Team Leader Assignment Department')}
 
                   {recsLoading ? (
                     <p className="py-4 text-center text-emerald-200/75">Evaluating eligible Team Leaders &amp; worker capacity...</p>
@@ -1100,9 +1189,11 @@ export default function ComplaintDetailModal({ detail, onClose, onUpdated }) {
                       Workflow B: Request Additional Information — Eligible Field Engineer Assignment
                     </h3>
                     <p className="text-[11px] text-emerald-200/75">
-                      Recommends active, approved Field Engineers matching the responsible department, jurisdiction, availability &amp; workload capacity.
+                      Recommends active, approved Field Engineers matching the selected department, jurisdiction, availability &amp; workload capacity.
                     </p>
                   </div>
+
+                  {renderDepartmentSelector('Field Engineer Department')}
 
                   {(() => {
                     const wfB = staffRecs?.workflow_b_field_engineers || {};
@@ -1187,10 +1278,35 @@ export default function ComplaintDetailModal({ detail, onClose, onUpdated }) {
                     );
                   })()}
 
+                  {hasAnyActiveAssignment && (
+                    <div className="space-y-2 rounded-lg border border-amber-500/60 bg-amber-950/30 p-3">
+                      <label className="flex items-center gap-2 font-semibold text-amber-200">
+                        <input
+                          type="checkbox"
+                          checked={allowReassignStaff}
+                          onChange={(e) => setAllowReassignStaff(e.target.checked)}
+                          className="accent-amber-400"
+                        />
+                        Existing active assignment detected — explicitly authorize reassignment
+                      </label>
+                      {allowReassignStaff && (
+                        <input
+                          type="text"
+                          required
+                          minLength={5}
+                          className="input-field text-xs"
+                          placeholder="Mandatory reassignment reason (min 5 chars)..."
+                          value={reassignStaffReason}
+                          onChange={(e) => setReassignStaffReason(e.target.value)}
+                        />
+                      )}
+                    </div>
+                  )}
+
                   <div className="grid gap-3 sm:grid-cols-2">
                     <div>
                       <label className="mb-1 block font-medium text-emerald-100">
-                        Specific Additional Information Required *
+                        Reason / Specific Additional Information Required *
                       </label>
                       <textarea
                         rows={2}
@@ -1203,14 +1319,27 @@ export default function ComplaintDetailModal({ detail, onClose, onUpdated }) {
                       />
                     </div>
                     <div>
-                      <label className="mb-1 block font-medium text-emerald-100">Investigation Deadline</label>
-                      <input
-                        type="date"
+                      <label className="mb-1 block font-medium text-emerald-100">
+                        Site Instructions for Field Engineer
+                      </label>
+                      <textarea
+                        rows={2}
                         className="input-field text-xs"
-                        value={infoDeadline}
-                        onChange={(e) => setInfoDeadline(e.target.value)}
+                        placeholder="Optional directions, site hazards, contacts, or priority photos to capture..."
+                        value={infoInstructions}
+                        onChange={(e) => setInfoInstructions(e.target.value)}
                       />
                     </div>
+                  </div>
+
+                  <div className="max-w-xs">
+                    <label className="mb-1 block font-medium text-emerald-100">Investigation Deadline</label>
+                    <input
+                      type="date"
+                      className="input-field text-xs"
+                      value={infoDeadline}
+                      onChange={(e) => setInfoDeadline(e.target.value)}
+                    />
                   </div>
 
                   {(staffRecs?.workflow_b_field_engineers?.eligible?.length || 0) > 0 && (
@@ -1232,6 +1361,7 @@ export default function ComplaintDetailModal({ detail, onClose, onUpdated }) {
                         submitting ||
                         !selectedInfoEngineerId ||
                         !infoConfirmed ||
+                        (hasAnyActiveAssignment && !allowReassignStaff) ||
                         (staffRecs?.workflow_b_field_engineers?.eligible?.length || 0) === 0
                       }
                       className="inline-flex items-center gap-1.5 rounded-lg bg-sky-500 px-3.5 py-2 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-50"
@@ -1253,7 +1383,7 @@ export default function ComplaintDetailModal({ detail, onClose, onUpdated }) {
                       onClick={() => handleVerifyComplaint('needs_info')}
                       className="ml-auto text-[11px] text-amber-300 underline"
                     >
-                      Or notify citizen directly using notes above
+                      Send clarification request to citizen instead
                     </button>
                   </div>
                 </form>
@@ -1608,6 +1738,7 @@ export default function ComplaintDetailModal({ detail, onClose, onUpdated }) {
                 <h3 className="text-sm font-bold text-sky-300">
                   Eligible Government Field Engineers ({eligibleEngineers.length})
                 </h3>
+                {renderDepartmentSelector('Field Engineer Department')}
 
                 {/* Active / Submitted Inspection Status & Report */}
                 {latestInspection && (
@@ -1802,8 +1933,8 @@ export default function ComplaintDetailModal({ detail, onClose, onUpdated }) {
                             >
                               <option value="">Same Engineer ({latestInspection.inspector?.full_name})</option>
                               {eligibleEngineers.map((e) => (
-                                <option key={e.id} value={e.id}>
-                                  {e.full_name} ({e.assigned_jurisdiction})
+                                <option key={e.engineer_id} value={e.engineer_id}>
+                                  {e.full_name} ({e.jurisdiction} • {e.department_name})
                                 </option>
                               ))}
                             </select>
@@ -1850,16 +1981,27 @@ export default function ComplaintDetailModal({ detail, onClose, onUpdated }) {
                 {canAct && ((!activeVerificationReq && !pendingInspection) || allowReassignEng) && (
                   <form onSubmit={handleAssignEngineer} className="space-y-3">
                     {eligibleEngineers.length === 0 ? (
-                      <p className="rounded-lg border border-emerald-800/60 bg-[#071c12] p-4 text-xs text-emerald-200/75">
-                        No active field engineers found. Provision or approve field engineers first.
-                      </p>
+                      <div className="space-y-2 rounded-lg border border-amber-600/50 bg-amber-950/30 p-3.5 text-xs text-amber-100">
+                        <p className="font-semibold text-amber-300">
+                          No eligible Field Engineers match the selected department, jurisdiction, and capacity requirements.
+                        </p>
+                        {ineligibleEngineers.length > 0 && (
+                          <div className="space-y-1 text-[11px] text-red-200">
+                            {ineligibleEngineers.map((eng) => (
+                              <p key={`${eng.engineer_id}-p2-inel`}>
+                                • <strong>{eng.full_name}</strong> ({eng.department_name}): {eng.failure_reasons.join(' | ')}
+                              </p>
+                            ))}
+                          </div>
+                        )}
+                      </div>
                     ) : (
                       <div className="grid gap-3 md:grid-cols-2">
                         {eligibleEngineers.map((eng) => {
-                          const isSelected = selectedEngineerId === eng.id;
+                          const isSelected = selectedEngineerId === eng.engineer_id;
                           return (
                             <label
-                              key={eng.id}
+                              key={eng.engineer_id}
                               className={`cursor-pointer rounded-xl border p-3.5 text-xs transition ${
                                 isSelected
                                   ? 'border-sky-400 bg-sky-950/40 ring-1 ring-sky-400'
@@ -1871,33 +2013,30 @@ export default function ComplaintDetailModal({ detail, onClose, onUpdated }) {
                                   <input
                                     type="radio"
                                     name="field-engineer"
-                                    value={eng.id}
+                                    value={eng.engineer_id}
                                     checked={isSelected}
-                                    onChange={() => setSelectedEngineerId(eng.id)}
+                                    onChange={() => setSelectedEngineerId(eng.engineer_id)}
                                     className="accent-sky-400"
                                   />
                                   <span className="font-bold text-white">{eng.full_name}</span>
                                 </div>
                                 <span className="rounded-full bg-emerald-500/20 px-2 py-0.5 text-[10px] font-bold uppercase text-emerald-300">
-                                  {eng.availability_status || 'available'}
+                                  {eng.is_recommended ? 'Recommended' : eng.availability_status || 'available'}
                                 </span>
                               </div>
                               <div className="mt-2 space-y-1 text-[11px] text-emerald-100/85">
                                 <p>
-                                  <strong>Department:</strong> {eng.department?.name || 'Roads & Public Works'}
+                                  <strong>Department:</strong> {eng.department_name || 'Unassigned'}
                                 </p>
                                 <p>
-                                  <strong>Jurisdiction:</strong> {eng.assigned_jurisdiction || eng.locality || 'Mangalore'}
+                                  <strong>Jurisdiction:</strong> {eng.jurisdiction || 'Mangalore'}
                                 </p>
                                 <p>
                                   <strong>Expertise:</strong> {eng.expertise || 'Field Infrastructure Inspection'}
                                 </p>
                                 <div className="flex flex-wrap gap-3 pt-1 text-sky-300">
                                   <span>
-                                    <strong>Workload:</strong> {eng.assignments_pending ?? 0} pending / {eng.assignments_total ?? 0} total
-                                  </span>
-                                  <span>
-                                    <strong>Active Inspections:</strong> {eng.active_inspections ?? eng.assignments_pending ?? 0}
+                                    <strong>Workload:</strong> {eng.active_assignments ?? 0}/{eng.max_capacity ?? 4} ({eng.capacity_status})
                                   </span>
                                 </div>
                               </div>
@@ -2048,6 +2187,7 @@ export default function ComplaintDetailModal({ detail, onClose, onUpdated }) {
 
             {stdMode === 'field_verify' && (
               <form onSubmit={handleAssignEngineer} className="space-y-3 rounded-lg border border-emerald-800/70 bg-[#04110b] p-4 text-xs">
+                {renderDepartmentSelector('Field Engineer Department')}
                 <div className="grid gap-3 sm:grid-cols-2">
                   <div>
                     <label className="mb-1 block font-medium text-emerald-100">Field Engineer *</label>
@@ -2057,10 +2197,14 @@ export default function ComplaintDetailModal({ detail, onClose, onUpdated }) {
                       value={selectedEngineerId}
                       onChange={(e) => setSelectedEngineerId(e.target.value)}
                     >
-                      <option value="">Select engineer...</option>
+                      <option value="">
+                        {eligibleEngineers.length === 0
+                          ? 'No eligible engineers for selected department & location'
+                          : 'Select eligible engineer...'}
+                      </option>
                       {eligibleEngineers.map((e) => (
-                        <option key={e.id} value={e.id}>
-                          {e.full_name} ({e.assigned_jurisdiction})
+                        <option key={e.engineer_id} value={e.engineer_id}>
+                          {e.full_name} — {e.department_name} ({e.jurisdiction} • {e.active_assignments}/{e.max_capacity})
                         </option>
                       ))}
                     </select>
@@ -2076,7 +2220,25 @@ export default function ComplaintDetailModal({ detail, onClose, onUpdated }) {
                     />
                   </div>
                 </div>
-                <button type="submit" disabled={submitting} className="btn-primary text-xs">
+                {ineligibleEngineers.length > 0 && (
+                  <details className="rounded border border-emerald-900/70 bg-[#071c12] p-2.5 text-[11px]">
+                    <summary className="cursor-pointer font-semibold text-amber-300">
+                      Excluded Engineers ({ineligibleEngineers.length}) — Eligibility Reasons
+                    </summary>
+                    <div className="mt-1.5 space-y-1 text-red-300">
+                      {ineligibleEngineers.map((eng) => (
+                        <p key={`${eng.engineer_id}-std-inel`}>
+                          <strong>{eng.full_name}</strong> ({eng.department_name}): {eng.failure_reasons.join(' | ')}
+                        </p>
+                      ))}
+                    </div>
+                  </details>
+                )}
+                <button
+                  type="submit"
+                  disabled={submitting || !selectedEngineerId || eligibleEngineers.length === 0}
+                  className="btn-primary text-xs disabled:opacity-50"
+                >
                   Send Field Verification Request
                 </button>
               </form>
@@ -2204,9 +2366,19 @@ export default function ComplaintDetailModal({ detail, onClose, onUpdated }) {
                     </div>
                     <StatusBadge status={vr.status} />
                   </div>
-                  {vr.requested_info_details && (
+                  {(vr.requested_info_details || vr.reason) && (
                     <p className="mt-1.5 text-amber-200">
-                      <strong>Requested Info:</strong> {vr.requested_info_details}
+                      <strong>Requested Info / Reason:</strong> {vr.requested_info_details || vr.reason}
+                    </p>
+                  )}
+                  {vr.instructions && (
+                    <p className="mt-1 text-emerald-100/85">
+                      <strong>Instructions:</strong> {vr.instructions}
+                    </p>
+                  )}
+                  {vr.deadline && (
+                    <p className="mt-1 text-[11px] text-emerald-300/80">
+                      <strong>Deadline:</strong> {vr.deadline}
                     </p>
                   )}
                   {vr.required_workers > 1 && (
@@ -2228,11 +2400,75 @@ export default function ComplaintDetailModal({ detail, onClose, onUpdated }) {
                     </div>
                   )}
                   {vr.inspection && (
-                    <div className="mt-2 rounded border border-sky-800/60 bg-sky-950/25 p-2.5">
-                      <p className="font-semibold text-sky-300">
-                        Field Engineer Report ({vr.inspection.government_review_status?.replace(/_/g, ' ')})
+                    <div className="mt-2 space-y-2 rounded border border-sky-800/60 bg-sky-950/25 p-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <p className="font-semibold text-sky-300">
+                          Field Engineer Report ({vr.inspection.government_review_status?.replace(/_/g, ' ') || 'pending verification'})
+                        </p>
+                        {vr.inspection.estimated_repair_cost != null && (
+                          <span className="font-mono text-[11px] text-amber-300">
+                            Est. Cost: ₹{Number(vr.inspection.estimated_repair_cost).toLocaleString()}
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-emerald-50">
+                        <strong>Observations:</strong> {vr.inspection.physical_observations}
                       </p>
-                      <p className="mt-0.5 text-emerald-50">{vr.inspection.physical_observations}</p>
+                      {vr.inspection.recommended_method && (
+                        <p className="text-emerald-100/85">
+                          <strong>Recommended Method:</strong> {vr.inspection.recommended_method}
+                        </p>
+                      )}
+                      {vr.inspection.safety_concerns && (
+                        <p className="text-amber-200">
+                          <strong>Safety Concerns:</strong> {vr.inspection.safety_concerns}
+                        </p>
+                      )}
+                      {vr.inspection.media_urls?.length > 0 && (
+                        <div className="grid grid-cols-3 gap-2">
+                          {vr.inspection.media_urls.map((url, idx) => (
+                            <img key={idx} src={url} alt={`Inspection evidence ${idx + 1}`} className="h-20 w-full rounded object-cover" />
+                          ))}
+                        </div>
+                      )}
+                      {vr.inspection.government_review_status === 'pending_verification' && canAct && (
+                        <div className="mt-2 space-y-2 rounded border border-amber-500/50 bg-amber-950/25 p-2.5">
+                          <p className="font-semibold text-amber-300">Review Field Engineer Findings</p>
+                          <input
+                            type="text"
+                            className="input-field text-xs"
+                            placeholder="Review notes or follow-up instructions (required if requesting more details or rejecting)..."
+                            value={infoReviewNotes}
+                            onChange={(e) => setInfoReviewNotes(e.target.value)}
+                          />
+                          <div className="flex flex-wrap gap-2">
+                            <button
+                              type="button"
+                              disabled={submitting}
+                              onClick={() => handleReviewFieldInspection(vr.inspection.id, 'approve')}
+                              className="btn-primary py-1.5 text-xs"
+                            >
+                              Approve Findings &amp; Verify Issue
+                            </button>
+                            <button
+                              type="button"
+                              disabled={submitting}
+                              onClick={() => handleReviewFieldInspection(vr.inspection.id, 'needs_info')}
+                              className="btn-secondary py-1.5 text-xs text-amber-200"
+                            >
+                              Request Follow-Up Details
+                            </button>
+                            <button
+                              type="button"
+                              disabled={submitting}
+                              onClick={() => handleReviewFieldInspection(vr.inspection.id, 'reject')}
+                              className="btn-danger py-1.5 text-xs"
+                            >
+                              Reject Report
+                            </button>
+                          </div>
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>

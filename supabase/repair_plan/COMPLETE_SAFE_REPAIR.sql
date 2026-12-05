@@ -572,13 +572,10 @@ CREATE POLICY "Engineers update own verification requests" ON public.field_verif
     USING (engineer_id = auth.uid() OR public.get_my_role() IN ('government_admin', 'department_officer'));
 
 -- ----------------------------------------------------------------------------
--- SECTION F: Migration 011 + 012 + 013 + 014 Catch-Up
--- Note: After Sections A-E complete cleanly, run:
---   supabase/migrations/011_budget_expenditure_ledger.sql
---   supabase/migrations/012_atomic_confirmation_promotion.sql
---   supabase/migrations/013_fcm_device_tokens.sql
---   supabase/migrations/014_intelligent_staff_assignment.sql
--- OR execute them directly below, followed by GRANTs & PostgREST reload.
+-- SECTION F: Migration 011 + 012 + 013 + 014 + 015 Catch-Up
+-- RECOMMENDED: Execute supabase/migrations/016_repair_field_verification_and_staff_workflow.sql
+-- directly in Supabase SQL Editor — it includes Sections A-E PLUS 011, 012, 013, 014,
+-- and 015 in one idempotent, non-destructive script.
 -- ----------------------------------------------------------------------------
 GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;
 GRANT ALL ON ALL TABLES IN SCHEMA public TO service_role;

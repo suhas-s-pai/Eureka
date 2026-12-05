@@ -435,9 +435,20 @@ export default function RoleApprovalPage() {
                               <>
                                 <button
                                   type="button"
-                                  onClick={() =>
-                                    setActionModal({ type: 'engineer', app, action: 'approve' })
-                                  }
+                                  onClick={() => {
+                                    const spec = String(app.specialization || '').toLowerCase();
+                                    const matched = departments.find((d) => {
+                                      const c = `${d.code || ''} ${d.name || ''}`.toLowerCase();
+                                      if (/civil|road|struct|highway|pothole|transport/.test(spec)) return c.includes('road');
+                                      if (/drain|sewer|storm/.test(spec)) return c.includes('drain');
+                                      if (/elect|power|light/.test(spec)) return c.includes('elec');
+                                      if (/water|hydraul|pipe/.test(spec)) return c.includes('water');
+                                      if (/waste|solid|sanit/.test(spec)) return c.includes('swm') || c.includes('waste');
+                                      return false;
+                                    });
+                                    setAssignDepartmentId(matched?.id || '');
+                                    setActionModal({ type: 'engineer', app, action: 'approve' });
+                                  }}
                                   className="rounded bg-emerald-500 px-2 py-1 text-[11px] font-bold text-forest-950 hover:bg-emerald-400"
                                 >
                                   Approve
@@ -615,20 +626,23 @@ export default function RoleApprovalPage() {
             {actionModal.type === 'engineer' && actionModal.action === 'approve' && (
               <div>
                 <label className="mb-1 block text-xs font-medium text-emerald-100">
-                  Assign Department (Optional)
+                  Assign Official Department
                 </label>
                 <select
                   className="input-field"
                   value={assignDepartmentId}
                   onChange={(e) => setAssignDepartmentId(e.target.value)}
                 >
-                  <option value="">Assign later...</option>
+                  <option value="">Leave Unassigned (assign later)...</option>
                   {departments.map((d) => (
                     <option key={d.id} value={d.id}>
                       {d.name}
                     </option>
                   ))}
                 </select>
+                <p className="mt-1 text-[11px] text-emerald-200/70">
+                  Sets the engineer&apos;s authoritative department in Supabase across both Government &amp; Field Engineer views.
+                </p>
               </div>
             )}
 

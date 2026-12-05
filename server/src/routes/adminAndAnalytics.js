@@ -148,7 +148,7 @@ async function fetchEngineersWithTelemetry() {
 
   const engineerIds = (engineers || []).map((e) => e.id);
 
-  const [reqsRes, inspRes, appsRes, auditsRes] = await Promise.all([
+  const [reqsRes, inspRes, appsRes, auditsRes, deptsRes] = await Promise.all([
     supabaseAdmin
       .from('field_verification_requests')
       .select('id, engineer_id, status')
@@ -180,7 +180,17 @@ async function fetchEngineersWithTelemetry() {
           .then((r) => (r.error ? { data: [] } : r))
           .catch(() => ({ data: [] }))
       : Promise.resolve({ data: [] }),
+    supabaseAdmin
+      .from('departments')
+      .select('id, name, code')
+      .then((r) => (r.error ? { data: [] } : r))
+      .catch(() => ({ data: [] })),
   ]);
+
+  const deptById = {};
+  for (const d of deptsRes.data || []) {
+    deptById[d.id] = d;
+  }
 
   const appByUser = {};
   for (const a of appsRes.data || []) {
@@ -255,6 +265,7 @@ async function fetchEngineersWithTelemetry() {
 
     return {
       ...e,
+      department: e.department || (e.department_id ? deptById[e.department_id] || null : null),
       expertise:
         e.expertise ||
         [appInfo?.specialization, appInfo?.technical_skills].filter(Boolean).join(' — ') ||
@@ -279,6 +290,7 @@ async function fetchEngineersWithTelemetry() {
       active_inspections: countsByEng[e.id]?.activeSite || 0,
       application_code: appInfo?.application_code || null,
       qualification: appInfo?.qualification || null,
+      specialization: appInfo?.specialization || null,
     };
   });
 }
@@ -479,6 +491,100 @@ router.post(
       });
 
       return sendSuccess(res, 'Field engineer provisioned successfully', { engineer: profile }, 201);
+    } catch (err) {
+      return next(err);
+    }
+  }
+);
+
+router.patch(
+  '/admin/engineers/:id/department',
+  authenticate,
+  authorize(ROLES.GOVERNMENT_ADMIN),
+  async (req, res, next) => {
+    try {
+      const { department_id, assigned_jurisdiction } = req.body;
+      const targetDeptId = department_id ? String(department_id).trim() : null;
+
+      const { data: existing, error: fetchErr } = await supabaseAdmin
+        .from('profiles')
+        .select('id, full_name, role, department_id, locality')
+        .eq('id', req.params.id)
+        .single();
+
+      if (fetchErr || !existing) throw new AppError('Field engineer not found', 404);
+      if (![ROLES.ENGINEER, ROLES.FIELD_INSPECTOR].includes(existing.role)) {
+        throw new AppError('Profile is not a field engineer or inspector.', 400);
+      }
+
+      let deptRow = null;
+      if (targetDeptId) {
+        const { data: dept, error: deptErr } = await supabaseAdmin
+          .from('departments')
+          .select('id, name, code')
+          .eq('id', targetDeptId)
+          .single();
+        if (deptErr || !dept) throw new AppError('Selected department not found', 404);
+        deptRow = dept;
+      }
+
+      const trimmedJurisdiction =
+        assigned_jurisdiction !== undefined ? String(assigned_jurisdiction || '').trim() || null : undefined;
+
+      const updates = {
+        department_id: targetDeptId,
+        ...(trimmedJurisdiction !== undefined
+          ? { assigned_jurisdiction: trimmedJurisdiction, locality: trimmedJurisdiction || existing.locality }
+          : {}),
+      };
+
+      let { data: updated, error: updErr } = await supabaseAdmin
+        .from('profiles')
+        .update(updates)
+        .eq('id', req.params.id)
+        .select('*, department:departments(id, name, code)')
+        .single();
+
+      if (updErr && isMissingSchemaError(updErr)) {
+        const fallbackUpdates = {
+          department_id: targetDeptId,
+          ...(trimmedJurisdiction !== undefined && trimmedJurisdiction ? { locality: trimmedJurisdiction } : {}),
+        };
+        const retry = await supabaseAdmin
+          .from('profiles')
+          .update(fallbackUpdates)
+          .eq('id', req.params.id)
+          .select('*, department:departments(id, name, code)')
+          .single();
+        updated = retry.data;
+        updErr = retry.error;
+      }
+
+      if (updErr) throw updErr;
+
+      await supabaseAdmin.from('notifications').insert({
+        user_id: existing.id,
+        title: deptRow ? `Department Assigned: ${deptRow.name}` : 'Department Assignment Cleared',
+        message: deptRow
+          ? `Your Field Engineer profile is now assigned to ${deptRow.name}${
+              trimmedJurisdiction ? ` (${trimmedJurisdiction})` : ''
+            }.`
+          : 'Your department assignment has been updated to Unassigned by Government Administration.',
+        type: 'info',
+      });
+
+      await logAudit({
+        user: req.profile,
+        action: 'FIELD_ENGINEER_DEPARTMENT_UPDATED',
+        entityType: 'profile',
+        entityId: existing.id,
+        previousValue: { department_id: existing.department_id },
+        newValue: { department_id: targetDeptId, department_name: deptRow?.name || null, assigned_jurisdiction: trimmedJurisdiction },
+      });
+
+      return sendSuccess(res, deptRow ? `Department updated to ${deptRow.name}` : 'Department cleared', {
+        engineer: { ...updated, department: deptRow || updated?.department || null },
+      });
     } catch (err) {
       return next(err);
     }

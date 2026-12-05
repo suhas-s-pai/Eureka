@@ -391,19 +391,35 @@ router.patch(
         );
       }
 
+      const resolvedDepartmentId = department_id || appRow.department_id || null;
+      const resolvedJurisdiction = assigned_jurisdiction || appRow.service_area || null;
       const profUpdates = {
         role: ROLES.ENGINEER,
         account_status: 'active',
-        ...(department_id ? { department_id } : {}),
-        ...(assigned_jurisdiction || appRow.service_area
-          ? { locality: assigned_jurisdiction || appRow.service_area }
+        ...(resolvedDepartmentId ? { department_id: resolvedDepartmentId } : {}),
+        ...(resolvedJurisdiction
+          ? { locality: resolvedJurisdiction, assigned_jurisdiction: resolvedJurisdiction }
           : {}),
       };
 
-      const { error: roleErr } = await supabaseAdmin
+      let { error: roleErr } = await supabaseAdmin
         .from('profiles')
         .update(profUpdates)
         .eq('id', appRow.user_id);
+
+      if (roleErr && ['42703', 'PGRST204'].includes(roleErr.code)) {
+        const fallbackUpdates = {
+          role: ROLES.ENGINEER,
+          account_status: 'active',
+          ...(resolvedDepartmentId ? { department_id: resolvedDepartmentId } : {}),
+          ...(resolvedJurisdiction ? { locality: resolvedJurisdiction } : {}),
+        };
+        const retry = await supabaseAdmin
+          .from('profiles')
+          .update(fallbackUpdates)
+          .eq('id', appRow.user_id);
+        roleErr = retry.error;
+      }
 
       if (roleErr) throw mapDbError(roleErr, 'Could not provision engineer role on user profile.');
 

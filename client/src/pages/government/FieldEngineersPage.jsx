@@ -20,6 +20,7 @@ import api from '../../services/api';
 import { useToast } from '../../contexts/ToastContext';
 import { useAuth } from '../../contexts/AuthContext';
 import { PriorityBadge, StatusBadge } from '../../components/StatusBadge';
+import { useRealtimeRefresh } from '../../contexts/RealtimeContext';
 
 const REVIEW_BADGE = {
   pending_verification: 'bg-amber-900/70 text-amber-300 border-amber-700/60',
@@ -62,6 +63,9 @@ export default function FieldEngineersPage() {
   const [blockTarget, setBlockTarget] = useState(null);
   const [blockReason, setBlockReason] = useState('');
   const [engineerDetail, setEngineerDetail] = useState(null);
+  const [editDeptId, setEditDeptId] = useState('');
+  const [editJurisdiction, setEditJurisdiction] = useState('');
+  const [savingDept, setSavingDept] = useState(false);
   const [provisionOpen, setProvisionOpen] = useState(false);
   const [provisionForm, setProvisionForm] = useState({
     mode: 'application',
@@ -87,8 +91,8 @@ export default function FieldEngineersPage() {
   const [inspDetail, setInspDetail] = useState(null);
   const [reviewingId, setReviewingId] = useState(null);
 
-  const load = () => {
-    setLoading(true);
+  const load = (silent = false) => {
+    if (!silent) setLoading(true);
     Promise.all([
       api.get('/admin/engineers').catch(() => ({ data: { data: { engineers: [] } } })),
       api.get('/inspections/requests').catch(() => ({ data: { data: { requests: [], schema_ready: true } } })),
@@ -108,10 +112,21 @@ export default function FieldEngineersPage() {
         const apps = (appRes.data.data.applications || []).filter((a) => a.status === 'APPROVED');
         setApprovedApplications(apps);
       })
-      .finally(() => setLoading(false));
+      .finally(() => {
+        if (!silent) setLoading(false);
+      });
   };
 
-  useEffect(load, []);
+  useEffect(() => {
+    load(false);
+  }, []);
+
+  useRealtimeRefresh(
+    ['field_verification_requests', 'inspections', 'audit_logs', 'master_issues'],
+    () => load(true),
+    [],
+    { debounceMs: 350 }
+  );
 
   const filteredEngineers = engineers.filter((eng) => {
     const q = filters.search.trim().toLowerCase();
@@ -141,9 +156,31 @@ export default function FieldEngineersPage() {
   const openEngineerDetail = async (eng) => {
     try {
       const res = await api.get(`/admin/engineers/${eng.id}`);
-      setEngineerDetail(res.data.data);
+      const detail = res.data.data;
+      setEngineerDetail(detail);
+      setEditDeptId(detail?.engineer?.department?.id || detail?.engineer?.department_id || '');
+      setEditJurisdiction(detail?.engineer?.assigned_jurisdiction || detail?.engineer?.locality || '');
     } catch (err) {
       toast.error(err.message);
+    }
+  };
+
+  const handleUpdateEngineerDepartment = async (e) => {
+    e.preventDefault();
+    if (!engineerDetail?.engineer?.id) return;
+    setSavingDept(true);
+    try {
+      const res = await api.patch(`/admin/engineers/${engineerDetail.engineer.id}/department`, {
+        department_id: editDeptId || null,
+        assigned_jurisdiction: editJurisdiction.trim() || null,
+      });
+      toast.success(res.data.message || 'Engineer department updated');
+      load();
+      await openEngineerDetail(engineerDetail.engineer);
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setSavingDept(false);
     }
   };
 
@@ -422,7 +459,14 @@ export default function FieldEngineersPage() {
                           <p className="text-emerald-100">{eng.email}</p>
                           <p className="text-emerald-300/70">{eng.phone || '—'}</p>
                         </td>
-                        <td className="px-3 py-3">{eng.department?.name || 'Unassigned'}</td>
+                        <td className="px-3 py-3">
+                          <span className={eng.department?.name ? 'text-emerald-100' : 'text-amber-300 font-medium'}>
+                            {eng.department?.name || 'Unassigned'}
+                          </span>
+                          {eng.specialization && (
+                            <p className="text-[10px] text-emerald-300/70">Spec: {eng.specialization}</p>
+                          )}
+                        </td>
                         <td className="px-3 py-3">{eng.assigned_jurisdiction || 'Mangalore'}</td>
                         <td className="px-3 py-3 text-center font-mono">{eng.assignments_total}</td>
                         <td className="px-3 py-3 text-center font-mono text-emerald-300">
@@ -824,12 +868,54 @@ export default function FieldEngineersPage() {
                 <strong>Jurisdiction:</strong> {engineerDetail.engineer.assigned_jurisdiction}
               </p>
               <p>
-                <strong>Expertise:</strong> {engineerDetail.engineer.expertise}
+                <strong>Specialization / Expertise:</strong>{' '}
+                {engineerDetail.engineer.specialization || engineerDetail.engineer.expertise}
               </p>
               <p>
                 <strong>Availability:</strong> {engineerDetail.engineer.availability_status}
               </p>
             </div>
+
+            {isAdmin && (
+              <form
+                onSubmit={handleUpdateEngineerDepartment}
+                className="space-y-3 rounded-lg border border-emerald-700/60 bg-[#04110b] p-3.5"
+              >
+                <p className="font-semibold text-emerald-300">
+                  Assign / Synchronize Official Department &amp; Jurisdiction
+                </p>
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <div>
+                    <label className="mb-1 block text-[11px] text-emerald-200/80">Official Department</label>
+                    <select
+                      className="input-field text-xs"
+                      value={editDeptId}
+                      onChange={(e) => setEditDeptId(e.target.value)}
+                    >
+                      <option value="">Unassigned</option>
+                      {departments.map((d) => (
+                        <option key={d.id} value={d.id}>
+                          {d.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] text-emerald-200/80">Assigned Jurisdiction</label>
+                    <input
+                      type="text"
+                      className="input-field text-xs"
+                      placeholder="e.g., Hampankatta Ward / Bejai"
+                      value={editJurisdiction}
+                      onChange={(e) => setEditJurisdiction(e.target.value)}
+                    />
+                  </div>
+                </div>
+                <button type="submit" disabled={savingDept} className="btn-primary py-1.5 text-xs">
+                  {savingDept ? 'Saving...' : 'Save Department & Jurisdiction'}
+                </button>
+              </form>
+            )}
 
             <div>
               <h4 className="mb-1.5 font-semibold text-white">

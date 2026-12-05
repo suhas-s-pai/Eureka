@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import {
   Briefcase,
+  ClipboardCheck,
   Upload,
   MapPin,
   Camera,
@@ -20,24 +22,31 @@ import {
 import PortalLayout from '../../layouts/PortalLayout';
 import MapPicker from '../../components/MapPicker';
 import api from '../../services/api';
+import { useAuth } from '../../contexts/AuthContext';
 import { useToast } from '../../contexts/ToastContext';
+import { useRealtimeRefresh } from '../../contexts/RealtimeContext';
 
 const STATUS_LABELS = {
-  pending: { label: 'Assigned', cls: 'bg-sky-500/20 text-sky-300' },
-  assigned: { label: 'Assigned', cls: 'bg-sky-500/20 text-sky-300' },
+  pending: { label: 'Pending Acceptance', cls: 'bg-sky-500/20 text-sky-300' },
+  assigned: { label: 'Pending Acceptance', cls: 'bg-sky-500/20 text-sky-300' },
+  accepted: { label: 'Accepted', cls: 'bg-cyan-500/20 text-cyan-300' },
   in_progress: { label: 'Inspection In Progress', cls: 'bg-amber-500/20 text-amber-300' },
   report_submitted: { label: 'Pending Government Review', cls: 'bg-purple-500/20 text-purple-300' },
+  findings_submitted: { label: 'Findings Submitted', cls: 'bg-purple-500/20 text-purple-300' },
+  in_review: { label: 'In Government Review', cls: 'bg-purple-500/20 text-purple-300' },
   completed: { label: 'Pending Government Review', cls: 'bg-purple-500/20 text-purple-300' },
   approved: { label: 'Approved', cls: 'bg-emerald-500/20 text-emerald-300' },
   rejected: { label: 'Re-Inspection Requested', cls: 'bg-red-500/20 text-red-300' },
 };
 
 export default function FieldEngineerPortal() {
+  const { profile, engineerApplication } = useAuth();
   const toast = useToast();
+  const [searchParams, setSearchParams] = useSearchParams();
   const [tasks, setTasks] = useState([]);
   const [notifications, setNotifications] = useState([]);
   const [loading, setLoading] = useState(true);
-  const [activeSection, setActiveSection] = useState('assigned'); // 'assigned' | 'upload'
+  const [activeSection, setActiveSection] = useState('pending'); // 'pending' | 'all' | 'upload'
   const [selectedTask, setSelectedTask] = useState(null);
   const [detailModal, setDetailModal] = useState(null);
 
@@ -83,27 +92,50 @@ export default function FieldEngineerPortal() {
     }
   };
 
-  const loadTasks = () => {
-    setLoading(true);
+  const loadTasks = (silent = false) => {
+    if (!silent) setLoading(true);
     Promise.all([
       api.get('/inspections/requests'),
       api.get('/notifications').catch(() => ({ data: { data: { notifications: [] } } })),
     ])
       .then(([reqRes, notifRes]) => {
-        setTasks(reqRes.data.data.requests || []);
+        const fetchedTasks = reqRes.data.data.requests || [];
+        setTasks(fetchedTasks);
         setNotifications(notifRes.data.data.notifications || []);
+
+        const deepReqId = searchParams.get('request');
+        if (deepReqId) {
+          const matched = fetchedTasks.find((t) => t.id === deepReqId);
+          if (matched) {
+            setDetailModal(matched);
+            if (['pending', 'assigned', 'accepted', 'in_progress', 'rejected'].includes(matched.status)) {
+              setSelectedTask(matched);
+            }
+          }
+        }
       })
-      .catch((err) => toast.error(err.message || 'Could not load assigned inspection tasks'))
-      .finally(() => setLoading(false));
+      .catch((err) => {
+        if (!silent) toast.error(err.message || 'Could not load assigned inspection tasks');
+      })
+      .finally(() => {
+        if (!silent) setLoading(false);
+      });
   };
 
   useEffect(() => {
-    loadTasks();
+    loadTasks(false);
     return () => {
       stopCameraTracks();
       if (previewUrl) URL.revokeObjectURL(previewUrl);
     };
   }, []);
+
+  useRealtimeRefresh(
+    ['field_verification_requests', 'inspections', 'audit_logs', 'notifications', 'master_issues'],
+    () => loadTasks(true),
+    [],
+    { debounceMs: 300 }
+  );
 
   useEffect(() => {
     if (camPhase === 'open' && videoRef.current && streamRef.current) {
@@ -133,13 +165,30 @@ export default function FieldEngineerPortal() {
     setOutcome('issue_confirmed');
   };
 
+  const handleAcceptRequest = async (task) => {
+    try {
+      await api.patch(`/inspections/requests/${task.id}/status`, {
+        status: 'accepted',
+        note: 'Field Engineer accepted verification request',
+      });
+      toast.success(`Accepted verification request ${task.request_code || task.master_issue?.issue_code}`);
+      loadTasks();
+      if (detailModal?.id === task.id) {
+        setDetailModal((prev) => (prev ? { ...prev, status: 'accepted' } : prev));
+      }
+    } catch (err) {
+      toast.error(err.message);
+    }
+  };
+
   const handleStartInspection = async (task) => {
     try {
-      if (['pending', 'assigned'].includes(task.status)) {
+      if (['pending', 'assigned', 'accepted'].includes(task.status)) {
         await api.post(`/inspections/requests/${task.id}/start`);
         toast.success(`Inspection started for ${task.request_code || task.master_issue?.issue_code}`);
       }
       resetInspectionForm();
+      setDetailModal(null);
       setSelectedTask(task);
       setActiveSection('upload');
       loadTasks();
@@ -310,7 +359,7 @@ export default function FieldEngineerPortal() {
       toast.success(data.message || 'Technical inspection report submitted for government decision');
       resetInspectionForm();
       setSelectedTask(null);
-      setActiveSection('assigned');
+      setActiveSection('pending');
       loadTasks();
     } catch (err) {
       toast.error(err.message || 'Failed to submit inspection report');
@@ -319,21 +368,48 @@ export default function FieldEngineerPortal() {
     }
   };
 
-  const navItems = [{ to: '/engineer', label: 'My Assigned Work', icon: Briefcase }];
+  const navItems = [{ to: '/engineer', label: 'Pending Verification Requests', icon: Briefcase }];
 
   const submittableTasks = tasks.filter((t) =>
-    ['pending', 'assigned', 'in_progress', 'rejected'].includes(t.status)
+    ['pending', 'assigned', 'accepted', 'in_progress', 'rejected'].includes(t.status)
   );
+  const displayedTasks = activeSection === 'pending' ? submittableTasks : tasks;
   const unreadAssignNotifs = notifications.filter((n) => !n.is_read && n.type === 'verification');
 
   return (
     <PortalLayout
       title="Field Engineer Inspection Portal"
-      subtitle="Inspect assigned potholes on site, record measurements & safety concerns, and submit technical recommendations"
+      subtitle="Review pending verification requests, inspect assigned sites, record findings & photos, and submit technical reports"
       navItems={navItems}
       badgeCounts={{ '/engineer': submittableTasks.length }}
     >
       <div className="space-y-6">
+        {/* Authoritative Field Engineer Profile & Department Bar (Responsive Desktop/Mobile) */}
+        <div className="card grid gap-3 border-emerald-800/70 bg-[#071c12] p-4 text-xs sm:grid-cols-2 lg:grid-cols-4">
+          <div>
+            <p className="text-[10px] font-semibold uppercase tracking-wider text-emerald-300/70">Field Engineer</p>
+            <p className="mt-0.5 font-bold text-white">{profile?.full_name || 'Engineer'}</p>
+          </div>
+          <div>
+            <p className="text-[10px] font-semibold uppercase tracking-wider text-emerald-300/70">Department</p>
+            <p className={`mt-0.5 font-semibold ${profile?.department?.name ? 'text-emerald-300' : 'text-amber-300'}`}>
+              {profile?.department?.name || 'Unassigned'}
+            </p>
+          </div>
+          <div>
+            <p className="text-[10px] font-semibold uppercase tracking-wider text-emerald-300/70">Jurisdiction</p>
+            <p className="mt-0.5 font-medium text-emerald-100">
+              {profile?.assigned_jurisdiction || profile?.locality || 'Mangalore'}
+            </p>
+          </div>
+          <div>
+            <p className="text-[10px] font-semibold uppercase tracking-wider text-emerald-300/70">Specialization</p>
+            <p className="mt-0.5 font-medium text-emerald-100">
+              {profile?.expertise || engineerApplication?.specialization || 'Not specified'}
+            </p>
+          </div>
+        </div>
+
         {/* Assignment Notification Banner */}
         {(unreadAssignNotifs.length > 0 || submittableTasks.length > 0) && (
           <div className="card flex flex-wrap items-center justify-between gap-3 border-sky-500/60 bg-sky-950/30 p-4 text-xs">
@@ -341,12 +417,12 @@ export default function FieldEngineerPortal() {
               <Bell className="mt-0.5 h-4 w-4 shrink-0 text-sky-400" />
               <div>
                 <p className="font-bold text-white">
-                  {submittableTasks.length} Active Inspection Assignment(s)
+                  {submittableTasks.length} Pending Verification / Inspection Request(s)
                   {unreadAssignNotifs.length > 0 ? ` • ${unreadAssignNotifs.length} new notification(s)` : ''}
                 </p>
                 <p className="mt-0.5 text-sky-100/80">
                   {unreadAssignNotifs[0]?.message ||
-                    'Visit the assigned site, capture measurements and photos, and submit your technical inspection report. Government authorizes repair separately.'}
+                    'Review assigned verification requests, visit the site, capture evidence and measurements, and submit your findings for Government review.'}
                 </p>
               </div>
             </div>
@@ -359,12 +435,23 @@ export default function FieldEngineerPortal() {
             type="button"
             onClick={() => {
               stopCameraTracks();
-              setActiveSection('assigned');
+              setActiveSection('pending');
             }}
-            className={activeSection === 'assigned' ? 'btn-primary' : 'btn-secondary'}
+            className={activeSection === 'pending' ? 'btn-primary' : 'btn-secondary'}
+          >
+            <ClipboardCheck className="h-4 w-4" />
+            Pending Verification Requests ({submittableTasks.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              stopCameraTracks();
+              setActiveSection('all');
+            }}
+            className={activeSection === 'all' ? 'btn-primary' : 'btn-secondary'}
           >
             <Briefcase className="h-4 w-4" />
-            My Assigned Work ({tasks.length})
+            All Assigned Work ({tasks.length})
           </button>
           <button
             type="button"
@@ -372,36 +459,46 @@ export default function FieldEngineerPortal() {
             className={activeSection === 'upload' ? 'btn-primary' : 'btn-secondary'}
           >
             <Upload className="h-4 w-4" />
-            Submit Technical Inspection Report
+            Submit Findings / Inspection Report
           </button>
         </div>
 
-        {/* SECTION A: MY ASSIGNED WORK */}
-        {activeSection === 'assigned' && (
+        {/* SECTION A: PENDING VERIFICATION REQUESTS / ALL ASSIGNED WORK */}
+        {(activeSection === 'pending' || activeSection === 'all') && (
           <div className="space-y-4">
             {loading ? (
               <div className="card p-8 text-center text-sm text-emerald-200/75">
-                Loading assigned inspection tasks...
+                Loading assigned verification requests...
               </div>
-            ) : tasks.length === 0 ? (
+            ) : displayedTasks.length === 0 ? (
               <div className="card p-8 text-center text-sm text-emerald-200/75">
-                No inspection tasks have been assigned to you yet.
+                {activeSection === 'pending'
+                  ? 'No pending verification requests assigned to you right now.'
+                  : 'No inspection tasks have been assigned to you yet.'}
               </div>
             ) : (
               <div className="grid gap-4 lg:grid-cols-2">
-                {tasks.map((task) => {
+                {displayedTasks.map((task) => {
                   const issue = task.master_issue || {};
                   const thumb = issue.media?.[0]?.public_url;
                   const badge = STATUS_LABELS[task.status] || STATUS_LABELS.assigned;
-                  const canStart = ['pending', 'assigned', 'in_progress', 'rejected'].includes(task.status);
+                  const canAccept = ['pending', 'assigned'].includes(task.status);
+                  const canStart = ['pending', 'assigned', 'accepted', 'in_progress', 'rejected'].includes(task.status);
 
                   return (
                     <div key={task.id} className="card flex flex-col justify-between space-y-4 p-5">
                       <div className="space-y-3">
                         <div className="flex flex-wrap items-center justify-between gap-2">
-                          <span className="font-mono text-xs font-bold text-emerald-400">
-                            Inspection Task: {task.request_code || issue.issue_code}
-                          </span>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-mono text-xs font-bold text-emerald-400">
+                              {task.request_code || issue.issue_code}
+                            </span>
+                            {task.assignment_kind === 'additional_info' && (
+                              <span className="rounded bg-amber-500/20 px-2 py-0.5 text-[10px] font-bold uppercase text-amber-200">
+                                Additional Info Request
+                              </span>
+                            )}
+                          </div>
                           <span className={`rounded-full px-2.5 py-0.5 text-[11px] font-bold ${badge.cls}`}>
                             {badge.label}
                           </span>
@@ -423,20 +520,23 @@ export default function FieldEngineerPortal() {
                         </div>
 
                         <div className="rounded-lg border border-emerald-800/60 bg-[#071c12] p-3 text-xs text-emerald-100/90">
-                          {task.assignment_kind === 'additional_info' && (
+                          {(task.requested_info_details || task.reason) && (
                             <p className="mb-1.5 rounded bg-amber-500/20 px-2 py-1 font-semibold text-amber-200">
-                              Additional Info Requested: {task.requested_info_details || task.reason}
+                              <strong>Requested Info / Reason:</strong> {task.requested_info_details || task.reason}
                             </p>
                           )}
                           <p>
-                            <strong>Citizen Description:</strong> {issue.description}
+                            <strong>Citizen Description:</strong> {issue.description || 'See attached photos and location.'}
                           </p>
-                          <p className="mt-1">
-                            <strong>Gov Instructions:</strong> {task.instructions || task.reason}
-                          </p>
+                          {task.instructions && (
+                            <p className="mt-1">
+                              <strong>Gov Instructions:</strong> {task.instructions}
+                            </p>
+                          )}
                           <p className="mt-1 text-[11px] text-emerald-300/70">
                             Assigned: {new Date(task.created_at).toLocaleDateString()}
                             {task.deadline ? ` • Deadline: ${task.deadline}` : ''}
+                            {issue.media?.length ? ` • ${issue.media.length} citizen photo(s)` : ''}
                           </p>
                         </div>
 
@@ -454,22 +554,34 @@ export default function FieldEngineerPortal() {
                           className="btn-secondary py-1.5 text-xs"
                         >
                           <MapPin className="h-3.5 w-3.5" />
-                          View Task &amp; Map
+                          View Details &amp; Evidence
                         </button>
-                        {canStart && (
-                          <button
-                            type="button"
-                            onClick={() => handleStartInspection(task)}
-                            className="btn-primary py-1.5 text-xs"
-                          >
-                            <Play className="h-3.5 w-3.5" />
-                            {task.status === 'in_progress'
-                              ? 'Continue Inspection'
-                              : task.status === 'rejected'
-                              ? 'Submit Follow-up Report'
-                              : 'Start Inspection'}
-                          </button>
-                        )}
+                        <div className="flex flex-wrap items-center gap-2">
+                          {canAccept && (
+                            <button
+                              type="button"
+                              onClick={() => handleAcceptRequest(task)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-cyan-500/60 bg-cyan-500/15 px-3 py-1.5 text-xs font-semibold text-cyan-200 hover:bg-cyan-500/25"
+                            >
+                              <CheckCircle2 className="h-3.5 w-3.5" />
+                              Accept Request
+                            </button>
+                          )}
+                          {canStart && (
+                            <button
+                              type="button"
+                              onClick={() => handleStartInspection(task)}
+                              className="btn-primary py-1.5 text-xs"
+                            >
+                              <Play className="h-3.5 w-3.5" />
+                              {task.status === 'in_progress'
+                                ? 'Continue & Submit Findings'
+                                : task.status === 'rejected'
+                                ? 'Submit Follow-up Report'
+                                : 'Start & Submit Findings'}
+                            </button>
+                          )}
+                        </div>
                       </div>
                     </div>
                   );
@@ -482,26 +594,44 @@ export default function FieldEngineerPortal() {
         {/* SECTION B: TECHNICAL INSPECTION REPORT */}
         {activeSection === 'upload' && (
           <form onSubmit={handleSubmitInspection} className="mx-auto max-w-3xl space-y-6">
-            <div className="card p-5">
-              <label className="mb-1.5 block text-xs font-semibold text-emerald-100">
-                Assigned Inspection Task *
-              </label>
-              <select
-                required
-                className="input-field"
-                value={selectedTask?.id || ''}
-                onChange={(e) => {
-                  const found = submittableTasks.find((t) => t.id === e.target.value);
-                  setSelectedTask(found || null);
-                }}
-              >
-                <option value="">Select an assigned inspection task...</option>
-                {submittableTasks.map((t) => (
-                  <option key={t.id} value={t.id}>
-                    {t.request_code || t.master_issue?.issue_code} — {t.master_issue?.title}
-                  </option>
-                ))}
-              </select>
+            <div className="card space-y-3 p-5">
+              <div>
+                <label className="mb-1.5 block text-xs font-semibold text-emerald-100">
+                  Assigned Verification / Inspection Task *
+                </label>
+                <select
+                  required
+                  className="input-field"
+                  value={selectedTask?.id || ''}
+                  onChange={(e) => {
+                    const found = submittableTasks.find((t) => t.id === e.target.value);
+                    setSelectedTask(found || null);
+                  }}
+                >
+                  <option value="">Select an assigned inspection task...</option>
+                  {submittableTasks.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.request_code || t.master_issue?.issue_code} — {t.master_issue?.title}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              {selectedTask && (
+                <div className="rounded-lg border border-amber-500/40 bg-amber-950/20 p-3 text-xs text-emerald-100">
+                  <p className="font-semibold text-amber-200">
+                    Requested Info / Reason: {selectedTask.requested_info_details || selectedTask.reason}
+                  </p>
+                  {selectedTask.instructions && (
+                    <p className="mt-1">
+                      <strong>Instructions:</strong> {selectedTask.instructions}
+                    </p>
+                  )}
+                  <p className="mt-1 text-emerald-200/80">
+                    <strong>Location:</strong> {selectedTask.master_issue?.address || selectedTask.master_issue?.locality || 'Mangalore'}
+                    {selectedTask.deadline ? ` • Deadline: ${selectedTask.deadline}` : ''}
+                  </p>
+                </div>
+              )}
             </div>
 
             {/* Step 1: Capture Location */}
@@ -852,25 +982,90 @@ export default function FieldEngineerPortal() {
         )}
       </div>
 
-      {/* Task Details & Map Modal */}
+      {/* Task Details, Citizen Evidence & Map Modal */}
       {detailModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
-          <div className="card max-h-[90vh] w-full max-w-xl space-y-4 overflow-y-auto p-6">
-            <div className="flex items-start justify-between">
+          <div className="card max-h-[90vh] w-full max-w-2xl space-y-4 overflow-y-auto p-6">
+            <div className="flex items-start justify-between gap-3">
               <div>
-                <span className="font-mono text-xs font-bold text-emerald-400">
-                  {detailModal.request_code || detailModal.master_issue?.issue_code}
-                </span>
-                <h3 className="text-base font-bold text-white">{detailModal.master_issue?.title}</h3>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-mono text-xs font-bold text-emerald-400">
+                    {detailModal.request_code || detailModal.master_issue?.issue_code}
+                  </span>
+                  {detailModal.assignment_kind === 'additional_info' && (
+                    <span className="rounded bg-amber-500/20 px-2 py-0.5 text-[10px] font-bold uppercase text-amber-200">
+                      Additional Info Request
+                    </span>
+                  )}
+                  <span
+                    className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                      (STATUS_LABELS[detailModal.status] || STATUS_LABELS.assigned).cls
+                    }`}
+                  >
+                    {(STATUS_LABELS[detailModal.status] || STATUS_LABELS.assigned).label}
+                  </span>
+                </div>
+                <h3 className="mt-1 text-base font-bold text-white">{detailModal.master_issue?.title}</h3>
               </div>
-              <button type="button" onClick={() => setDetailModal(null)}>
+              <button
+                type="button"
+                onClick={() => {
+                  setDetailModal(null);
+                  if (searchParams.has('request')) {
+                    const next = new URLSearchParams(searchParams);
+                    next.delete('request');
+                    setSearchParams(next, { replace: true });
+                  }
+                }}
+              >
                 <X className="h-5 w-5 text-emerald-300" />
               </button>
             </div>
 
-            <p className="text-xs text-emerald-200/85">
-              <strong>Location:</strong> {detailModal.master_issue?.address || detailModal.master_issue?.locality}
-            </p>
+            <div className="space-y-2 rounded-lg border border-emerald-800/60 bg-[#071c12] p-3.5 text-xs text-emerald-100">
+              {(detailModal.requested_info_details || detailModal.reason) && (
+                <p className="rounded bg-amber-500/20 px-2.5 py-1.5 font-semibold text-amber-200">
+                  <strong>Reason / Additional Info Needed:</strong> {detailModal.requested_info_details || detailModal.reason}
+                </p>
+              )}
+              {detailModal.instructions && (
+                <p>
+                  <strong>Officer Instructions:</strong> {detailModal.instructions}
+                </p>
+              )}
+              {detailModal.deadline && (
+                <p>
+                  <strong>Deadline:</strong> {detailModal.deadline}
+                </p>
+              )}
+              <p>
+                <strong>Citizen Report Description:</strong>{' '}
+                {detailModal.master_issue?.description || 'No description provided.'}
+              </p>
+              <p>
+                <strong>Location:</strong>{' '}
+                {detailModal.master_issue?.address || detailModal.master_issue?.locality || 'Mangalore'}
+              </p>
+            </div>
+
+            {detailModal.master_issue?.media?.length > 0 && (
+              <div className="space-y-2">
+                <p className="text-xs font-semibold uppercase tracking-wider text-emerald-300">
+                  Citizen Evidence Photos ({detailModal.master_issue.media.length})
+                </p>
+                <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+                  {detailModal.master_issue.media.map((m, idx) => (
+                    <a key={m.id || idx} href={m.public_url} target="_blank" rel="noreferrer">
+                      <img
+                        src={m.public_url}
+                        alt={m.file_name || `Citizen evidence ${idx + 1}`}
+                        className="h-28 w-full rounded-lg border border-emerald-800/60 object-cover"
+                      />
+                    </a>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {detailModal.master_issue?.latitude && detailModal.master_issue?.longitude && (
               <>
@@ -886,12 +1081,39 @@ export default function FieldEngineerPortal() {
                   href={`https://www.google.com/maps/dir/?api=1&destination=${detailModal.master_issue.latitude},${detailModal.master_issue.longitude}`}
                   target="_blank"
                   rel="noreferrer"
-                  className="btn-primary w-full text-xs"
+                  className="btn-secondary w-full text-xs"
                 >
                   <ExternalLink className="h-3.5 w-3.5" />
                   Open Directions to Site
                 </a>
               </>
+            )}
+
+            {['pending', 'assigned', 'accepted', 'in_progress', 'rejected'].includes(detailModal.status) && (
+              <div className="flex flex-wrap justify-end gap-2 border-t border-emerald-800/60 pt-3">
+                {['pending', 'assigned'].includes(detailModal.status) && (
+                  <button
+                    type="button"
+                    onClick={() => handleAcceptRequest(detailModal)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-cyan-500/60 bg-cyan-500/15 px-3 py-2 text-xs font-semibold text-cyan-200 hover:bg-cyan-500/25"
+                  >
+                    <CheckCircle2 className="h-3.5 w-3.5" />
+                    Accept Request
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => handleStartInspection(detailModal)}
+                  className="btn-primary text-xs"
+                >
+                  <Play className="h-3.5 w-3.5" />
+                  {detailModal.status === 'in_progress'
+                    ? 'Continue & Submit Findings'
+                    : detailModal.status === 'rejected'
+                    ? 'Submit Follow-up Report'
+                    : 'Start Inspection & Submit Findings'}
+                </button>
+              </div>
             )}
           </div>
         </div>

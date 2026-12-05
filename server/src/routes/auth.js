@@ -10,7 +10,7 @@ const router = express.Router();
 router.get('/me', authenticate, async (req, res, next) => {
   try {
     const db = req.dbClient || supabaseAdmin;
-    const [{ data: teamApp }, { data: engineerApp }, { data: approvedTeam }] = await Promise.all([
+    const [{ data: teamApp }, { data: engineerApp }, { data: approvedTeam }, { data: deptRow }] = await Promise.all([
       db
         .from('repair_team_applications')
         .select('*')
@@ -30,10 +30,22 @@ router.get('/me', authenticate, async (req, res, next) => {
         .select('*, department:departments(id, name, code)')
         .eq('leader_id', req.profile.id)
         .maybeSingle(),
+      req.profile.department_id
+        ? supabaseAdmin
+            .from('departments')
+            .select('id, name, code')
+            .eq('id', req.profile.department_id)
+            .maybeSingle()
+        : Promise.resolve({ data: null }),
     ]);
 
+    const enrichedProfile = {
+      ...req.profile,
+      department: deptRow || null,
+    };
+
     return sendSuccess(res, 'Authenticated profile retrieved', {
-      profile: req.profile,
+      profile: enrichedProfile,
       permissions: ROLE_PERMISSIONS[req.profile.role] || [],
       team_application: teamApp || null,
       engineer_application: engineerApp || null,

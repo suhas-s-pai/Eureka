@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import GovShell from './GovShell';
 import api from '../../services/api';
+import { useRealtimeRefresh } from '../../contexts/RealtimeContext';
 import { useToast } from '../../contexts/ToastContext';
 import { useAuth } from '../../contexts/AuthContext';
 import {
@@ -50,8 +51,8 @@ export default function IntelligenceQueuePage() {
 
   const canAct = ['government_admin', 'department_officer'].includes(profile?.role);
 
-  const loadQueue = () => {
-    setLoading(true);
+  const loadQueue = (silent = false) => {
+    if (!silent) setLoading(true);
     const params = new URLSearchParams();
     if (filters.department_id) params.append('department_id', filters.department_id);
     if (filters.jurisdiction_id) params.append('jurisdiction_id', filters.jurisdiction_id);
@@ -62,8 +63,12 @@ export default function IntelligenceQueuePage() {
     api
       .get(`/intelligence/queue?${params.toString()}`)
       .then((res) => setQueue(res.data.data.queue || []))
-      .catch((err) => toast.error(err.message))
-      .finally(() => setLoading(false));
+      .catch((err) => {
+        if (!silent) toast.error(err.message);
+      })
+      .finally(() => {
+        if (!silent) setLoading(false);
+      });
   };
 
   useEffect(() => {
@@ -79,8 +84,15 @@ export default function IntelligenceQueuePage() {
   }, []);
 
   useEffect(() => {
-    loadQueue();
+    loadQueue(false);
   }, [filters.department_id, filters.jurisdiction_id, filters.category_id, filters.priority_level]);
+
+  useRealtimeRefresh(
+    ['master_issues', 'reports', 'community_verification_votes', 'risk_assessments'],
+    () => loadQueue(true),
+    [filters.department_id, filters.jurisdiction_id, filters.category_id, filters.priority_level, filters.search],
+    { debounceMs: 300 }
+  );
 
   const handleRecalculate = async (issueId) => {
     try {

@@ -11,6 +11,7 @@ import {
 } from '../validators/schemas.js';
 import { sendSuccess, AppError } from '../utils/apiResponse.js';
 import { getFirebaseMessagingStatus, hashToken } from '../services/fcmService.js';
+import { syncEligibleVerificationRequestsForCitizen } from '../services/communityVerificationService.js';
 
 const router = express.Router();
 
@@ -308,6 +309,7 @@ router.post('/followed-locations', authenticate, async (req, res, next) => {
   try {
     const parsed = followedLocationSchema.parse(req.body);
     const created = await insertFollowedLocationRow(parsed, req.profile.id);
+    await syncEligibleVerificationRequestsForCitizen(req.profile.id, { notifyNewMatches: true }).catch(() => {});
     return sendSuccess(res, 'Location followed', { location: created }, 201);
   } catch (err) {
     return next(err);
@@ -322,6 +324,7 @@ router.post('/followed-locations/batch', authenticate, async (req, res, next) =>
       const saved = await insertFollowedLocationRow(item, req.profile.id);
       created.push(saved);
     }
+    await syncEligibleVerificationRequestsForCitizen(req.profile.id, { notifyNewMatches: true }).catch(() => {});
     return sendSuccess(res, `Saved ${created.length} frequent location(s)`, { locations: created }, 201);
   } catch (err) {
     return next(err);
@@ -356,6 +359,7 @@ router.patch('/followed-locations/:id', authenticate, async (req, res, next) => 
 
     if (error) throw error;
     if (!data) throw new AppError('Followed location not found', 404);
+    await syncEligibleVerificationRequestsForCitizen(req.profile.id, { notifyNewMatches: true }).catch(() => {});
     return sendSuccess(res, 'Followed location updated', { location: data });
   } catch (err) {
     return next(err);

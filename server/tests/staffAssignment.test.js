@@ -1083,3 +1083,363 @@ test('Atomic Postgres RPC path invokes assign_team_leader_verification_atomic, a
     restore();
   }
 });
+
+test('City-level Mangalore fallback allows ward Field Engineers while specific ward mismatch blocks them', () => {
+  const mock = createStaffAssignmentMockDb();
+
+  // Issue with generic city-only locality ("Mangalore") and null jurisdiction_id/ward
+  const cityFallbackIssue = {
+    id: '55550000-0000-4000-8000-000000000090',
+    department_id: '11111111-1111-4111-8111-111111111101',
+    jurisdiction_id: null,
+    ward: null,
+    locality: 'Mangalore',
+    category: mock.db.issue_categories[0],
+  };
+
+  const cityRes = evaluateFieldEngineerCandidates({
+    issue: cityFallbackIssue,
+    profiles: mock.db.profiles,
+    verificationRequests: mock.db.field_verification_requests,
+    departments: mock.db.departments,
+  });
+  assert.ok(
+    cityRes.eligible.some((e) => e.engineer_id === 'eeee0000-0000-4000-8000-000000000001'),
+    'Ward-assigned engineer in Mangalore should be eligible when issue only specifies city-level Mangalore'
+  );
+
+  // Issue with specific mismatched ward ("Surathkal")
+  const surathkalIssue = {
+    id: '55550000-0000-4000-8000-000000000091',
+    department_id: '11111111-1111-4111-8111-111111111101',
+    jurisdiction_id: null,
+    ward: 'Surathkal',
+    locality: 'Surathkal',
+    category: mock.db.issue_categories[0],
+  };
+
+  const wardRes = evaluateFieldEngineerCandidates({
+    issue: surathkalIssue,
+    profiles: mock.db.profiles,
+    verificationRequests: mock.db.field_verification_requests,
+    departments: mock.db.departments,
+  });
+  assert.equal(wardRes.eligible.length, 0);
+  const engCheck = wardRes.ineligible.find((e) => e.engineer_id === 'eeee0000-0000-4000-8000-000000000001');
+  assert.ok(engCheck.failure_reasons.some((r) => r.includes('Jurisdiction mismatch')));
+});
+
+test('Workflow B end-to-end: Officer assigns engineer -> Engineer accepts, starts, submits findings -> Officer approves', async () => {
+  const mock = createStaffAssignmentMockDb();
+  const restore = installMock(mock);
+  try {
+    // 1. Officer assigns eligible Field Engineer with reason, instructions, and deadline
+    const assignRes = await invokeApp(
+      'POST',
+      '/api/issues/55550000-0000-4000-8000-000000000003/request-additional-info',
+      'token-off1',
+      {
+        engineer_id: 'eeee0000-0000-4000-8000-000000000001',
+        requested_info_details: 'Measure crater depth and check underground utility cable exposure',
+        instructions: 'Capture scale photo along kerb and verify waterlogging around storm grate.',
+        deadline: '2026-12-31',
+      }
+    );
+    assert.equal(assignRes.status, 201);
+    const createdReq = assignRes.body.data.request;
+    assert.equal(createdReq.engineer_id, 'eeee0000-0000-4000-8000-000000000001');
+    assert.equal(createdReq.assignment_kind, 'additional_info');
+    assert.equal(
+      createdReq.instructions,
+      'Capture scale photo along kerb and verify waterlogging around storm grate.'
+    );
+
+    // Engineer notification created with request deep link
+    const engNotif = mock.db.notifications.find(
+      (n) => n.user_id === 'eeee0000-0000-4000-8000-000000000001' && n.metadata?.assignment_id === createdReq.id
+    );
+    assert.ok(engNotif, 'Assigned engineer must receive notification');
+    assert.equal(engNotif.metadata.action_url, `/engineer?request=${createdReq.id}`);
+
+    // 2. Engineer fetches Pending Verification Requests via GET /api/inspections/requests
+    const listRes = await invokeApp('GET', '/api/inspections/requests', 'token-eng');
+    assert.equal(listRes.status, 200);
+    assert.ok(listRes.body.data.requests.some((r) => r.id === createdReq.id));
+
+    // 3. Engineer accepts the request
+    const acceptRes = await invokeApp(
+      'PATCH',
+      `/api/inspections/requests/${createdReq.id}/status`,
+      'token-eng',
+      { status: 'accepted' }
+    );
+    assert.equal(acceptRes.status, 200);
+    assert.equal(acceptRes.body.data.request.status, 'accepted');
+
+    // 4. Engineer starts inspection
+    const startRes = await invokeApp('POST', `/api/inspections/requests/${createdReq.id}/start`, 'token-eng');
+    assert.equal(startRes.status, 200);
+    assert.equal(startRes.body.data.request.status, 'in_progress');
+
+    // 5. Engineer submits technical findings
+    const submitRes = await invokeApp('POST', '/api/inspections', 'token-eng', {
+      master_issue_id: '55550000-0000-4000-8000-000000000003',
+      verification_request_id: createdReq.id,
+      inspection_type: 'engineering',
+      physical_observations: 'Measured 18cm base depression exposing storm drain shoulder; no telecom cable damage.',
+      recommended_method: 'Sub-base compaction + hot-mix overlay patch',
+      estimated_repair_cost: 28000,
+      estimated_duration_hours: 6,
+      verification_result: 'verified',
+      inspection_outcome: 'issue_confirmed',
+    });
+    assert.equal(submitRes.status, 201);
+    const inspection = submitRes.body.data.inspection;
+    assert.equal(inspection.verification_request_id, createdReq.id);
+
+    const reqAfterSubmit = mock.db.field_verification_requests.find((r) => r.id === createdReq.id);
+    assert.equal(reqAfterSubmit.status, 'report_submitted');
+
+    const issueAfterSubmit = mock.db.master_issues.find((i) => i.id === '55550000-0000-4000-8000-000000000003');
+    assert.equal(issueAfterSubmit.status, 'inspection_submitted');
+
+    // Government officials notified with direct issue deep link
+    const govNotif = mock.db.notifications.find(
+      (n) =>
+        ['aaaa0000-0000-4000-8000-000000000001', 'aaaa0000-0000-4000-8000-000000000002'].includes(n.user_id) &&
+        n.metadata?.inspection_id === inspection.id
+    );
+    assert.ok(govNotif, 'Government official must receive findings submitted notification');
+    assert.equal(govNotif.metadata.action_url, '/gov/issues?issue=55550000-0000-4000-8000-000000000003');
+
+    // 6. Officer reviews and approves findings -> unlocks verified issue status
+    const reviewRes = await invokeApp(
+      'PATCH',
+      `/api/inspections/${inspection.id}/review`,
+      'token-off1',
+      { action: 'approve', reason: 'Verified findings complete and accurate.' }
+    );
+    assert.equal(reviewRes.status, 200);
+
+    const issueFinal = mock.db.master_issues.find((i) => i.id === '55550000-0000-4000-8000-000000000003');
+    assert.equal(issueFinal.status, 'verified');
+    assert.equal(issueFinal.verification_status, 'field_verified');
+  } finally {
+    restore();
+  }
+});
+
+test('Unmigrated field_verification_requests (PGRST205) degrades cleanly to persisted audit_logs + notifications workflow end-to-end', async () => {
+  const mock = createStaffAssignmentMockDb();
+  const origFrom = mock.from;
+  mock.from = (table) => {
+    if (table === 'field_verification_requests') {
+      const failErr = {
+        code: 'PGRST205',
+        message: "Could not find the table 'public.field_verification_requests' in the schema cache",
+      };
+      const failChain = {
+        select() { return failChain; },
+        insert() { return failChain; },
+        update() { return failChain; },
+        eq() { return failChain; },
+        in() { return failChain; },
+        order() { return failChain; },
+        single: async () => ({ data: null, error: failErr }),
+        maybeSingle: async () => ({ data: null, error: failErr }),
+        then(resolve) { return Promise.resolve({ data: null, error: failErr }).then(resolve); },
+      };
+      return failChain;
+    }
+    return origFrom(table);
+  };
+
+  const restore = installMock(mock);
+  try {
+    // 1. Officer sends verification request via POST /api/inspections/requests -> 201 via audit_logs fallback
+    const assignRes = await invokeApp('POST', '/api/inspections/requests', 'token-off1', {
+      master_issue_id: '55550000-0000-4000-8000-000000000003',
+      engineer_id: 'eeee0000-0000-4000-8000-000000000001',
+      reason: 'Verify storm drain shoulder clearance',
+      instructions: 'Take kerb ruler photo',
+    });
+    assert.equal(assignRes.status, 201);
+    const reqId = assignRes.body.data.request.id;
+    assert.equal(assignRes.body.data.request.storage_mode, 'audit_ledger_fallback');
+
+    // Duplicate check still prevents overwriting unless authorized
+    const dupBlocked = await invokeApp('POST', '/api/inspections/requests', 'token-off1', {
+      master_issue_id: '55550000-0000-4000-8000-000000000003',
+      engineer_id: 'eeee0000-0000-4000-8000-000000000001',
+      reason: 'Duplicate attempt',
+    });
+    assert.equal(dupBlocked.status, 409);
+
+    // 2. Engineer sees task in GET /api/inspections/requests
+    const engList = await invokeApp('GET', '/api/inspections/requests', 'token-eng');
+    assert.equal(engList.status, 200);
+    assert.equal(engList.body.data.storage_mode, 'audit_ledger_fallback');
+    assert.ok(engList.body.data.requests.some((r) => r.id === reqId));
+
+    // 3. Engineer accepts & starts task cleanly
+    const accRes = await invokeApp('PATCH', `/api/inspections/requests/${reqId}/status`, 'token-eng', {
+      status: 'accepted',
+    });
+    assert.equal(accRes.status, 200);
+    assert.equal(accRes.body.data.request.status, 'accepted');
+
+    const startRes = await invokeApp('POST', `/api/inspections/requests/${reqId}/start`, 'token-eng');
+    assert.equal(startRes.status, 200);
+    assert.equal(startRes.body.data.request.status, 'in_progress');
+
+    // 4. Issue detail exposes reconstructed request on Government view
+    const detailRes = await invokeApp('GET', '/api/issues/55550000-0000-4000-8000-000000000003', 'token-off1');
+    assert.equal(detailRes.status, 200);
+    assert.ok(detailRes.body.data.verification_requests.some((r) => r.id === reqId && r.status === 'in_progress'));
+
+    // 5. Engineer submits inspection & Gov Officer approves it
+    const inspRes = await invokeApp('POST', '/api/inspections', 'token-eng', {
+      master_issue_id: '55550000-0000-4000-8000-000000000003',
+      verification_request_id: reqId,
+      inspection_type: 'field',
+      physical_observations: 'Measured 15cm edge drop with sound storm drain wall.',
+      verification_result: 'verified',
+      inspection_outcome: 'issue_confirmed',
+    });
+    assert.equal(inspRes.status, 201);
+
+    const revRes = await invokeApp(
+      'PATCH',
+      `/api/inspections/${inspRes.body.data.inspection.id}/review`,
+      'token-off1',
+      { action: 'approve', reason: 'Verified on site.' }
+    );
+    assert.equal(revRes.status, 200);
+
+    const engListAfter = await invokeApp('GET', '/api/inspections/requests', 'token-eng');
+    const finalReq = engListAfter.body.data.requests.find((r) => r.id === reqId);
+    assert.equal(finalReq.status, 'approved');
+  } finally {
+    restore();
+  }
+});
+
+test('POST /api/inspections/requests enforces Field Engineer capacity/department eligibility and creates request + notification', async () => {
+  const mock = createStaffAssignmentMockDb();
+  // Create an engineer from wrong department
+  mock.db.profiles.push({
+    id: 'eeee0000-0000-4000-8000-000000000099',
+    email: 'eng.drain@kudla.gov',
+    full_name: 'Eng. Drainage WrongDept',
+    role: 'engineer',
+    department_id: '11111111-1111-4111-8111-111111111102',
+    assigned_jurisdiction: 'Hampankatta Ward',
+    availability_status: 'available',
+    account_status: 'active',
+  });
+
+  const restore = installMock(mock);
+  try {
+    // Wrong department engineer must be blocked with 400
+    const blockedWrongDept = await invokeApp('POST', '/api/inspections/requests', 'token-off1', {
+      master_issue_id: '55550000-0000-4000-8000-000000000003',
+      engineer_id: 'eeee0000-0000-4000-8000-000000000099',
+      reason: 'Should fail department check',
+    });
+    assert.equal(blockedWrongDept.status, 400);
+    assert.ok(blockedWrongDept.body.message.includes('Department mismatch'));
+
+    // At-capacity engineer must be blocked with 409
+    const blockedCap = await invokeApp('POST', '/api/inspections/requests', 'token-off1', {
+      master_issue_id: '55550000-0000-4000-8000-000000000003',
+      engineer_id: 'eeee0000-0000-4000-8000-000000000002',
+      reason: 'Should fail capacity check',
+    });
+    assert.equal(blockedCap.status, 409);
+    assert.ok(blockedCap.body.message.includes('capacity'));
+
+    // Eligible engineer succeeds, notifies, and reserves capacity
+    const okRes = await invokeApp('POST', '/api/inspections/requests', 'token-off1', {
+      master_issue_id: '55550000-0000-4000-8000-000000000003',
+      engineer_id: 'eeee0000-0000-4000-8000-000000000001',
+      reason: 'On-site inspection of crater dimensions and drainage run-off',
+      instructions: 'Measure depth at center and shoulder',
+    });
+    assert.equal(okRes.status, 201);
+    assert.equal(okRes.body.data.request.engineer_id, 'eeee0000-0000-4000-8000-000000000001');
+    const notif = mock.db.notifications.find(
+      (n) => n.user_id === 'eeee0000-0000-4000-8000-000000000001' && n.metadata?.assignment_id === okRes.body.data.request.id
+    );
+    assert.ok(notif);
+    assert.equal(notif.metadata.action_url, `/engineer?request=${okRes.body.data.request.id}`);
+  } finally {
+    restore();
+  }
+});
+
+test('Authoritative department synchronization: /api/auth/me and /api/admin/engineers reflect PATCH /api/admin/engineers/:id/department identically', async () => {
+  const mock = createStaffAssignmentMockDb();
+  mock.db.profiles.push({
+    id: 'eeee0000-0000-4000-8000-000000000055',
+    email: 'eng.sync@kudla.gov',
+    full_name: 'Eng. Sync Verify',
+    role: 'engineer',
+    department_id: null,
+    locality: 'Bejai',
+    account_status: 'active',
+  });
+  mock.db.field_engineer_applications.push({
+    id: 'fea-sync-1',
+    user_id: 'eeee0000-0000-4000-8000-000000000055',
+    application_code: 'FEA-5500',
+    qualification: 'B.E. Civil',
+    specialization: 'Civil',
+    service_area: 'Bejai',
+    status: 'APPROVED',
+  });
+
+  // Wire token for eng.sync and gov admin (token-off2 has role government_admin)
+  const origGetUser = mock.auth.getUser;
+  mock.auth.getUser = async (token) => {
+    if (token === 'token-eng-sync') {
+      return { data: { user: { id: 'eeee0000-0000-4000-8000-000000000055', email: 'eng.sync@kudla.gov' } }, error: null };
+    }
+    return origGetUser(token);
+  };
+
+  const restore = installMock(mock);
+  try {
+    // Initially Unassigned on BOTH /api/auth/me (Field Engineer view) and /api/admin/engineers (Gov Dashboard)
+    const meBefore = await invokeApp('GET', '/api/auth/me', 'token-eng-sync');
+    assert.equal(meBefore.status, 200);
+    assert.equal(meBefore.body.data.profile.department_id, null);
+    assert.equal(meBefore.body.data.profile.department, null);
+
+    const govBefore = await invokeApp('GET', '/api/admin/engineers', 'token-off2');
+    assert.equal(govBefore.status, 200);
+    const govEngBefore = govBefore.body.data.engineers.find((e) => e.id === 'eeee0000-0000-4000-8000-000000000055');
+    assert.equal(govEngBefore.department ?? null, null);
+    assert.equal(govEngBefore.specialization, 'Civil');
+
+    // Government Admin assigns Roads & Public Works (DEPT-ROADS)
+    const updRes = await invokeApp(
+      'PATCH',
+      '/api/admin/engineers/eeee0000-0000-4000-8000-000000000055/department',
+      'token-off2',
+      { department_id: '11111111-1111-4111-8111-111111111101', assigned_jurisdiction: 'Bejai Ward' }
+    );
+    assert.equal(updRes.status, 200);
+    assert.equal(updRes.body.data.engineer.department.name, 'Roads & Public Works');
+
+    // Both views now read identical authoritative department from Supabase
+    const meAfter = await invokeApp('GET', '/api/auth/me', 'token-eng-sync');
+    assert.equal(meAfter.body.data.profile.department.name, 'Roads & Public Works');
+
+    const govAfter = await invokeApp('GET', '/api/admin/engineers', 'token-off2');
+    const govEngAfter = govAfter.body.data.engineers.find((e) => e.id === 'eeee0000-0000-4000-8000-000000000055');
+    assert.equal(govEngAfter.department.name, 'Roads & Public Works');
+    assert.equal(govEngAfter.assigned_jurisdiction, 'Bejai Ward');
+  } finally {
+    restore();
+  }
+});

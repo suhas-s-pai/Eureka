@@ -24,6 +24,16 @@ import {
   withStaffAssignmentLock,
 } from '../services/staffRecommendationService.js';
 import { createAndDispatchNotification } from '../services/notificationService.js';
+import {
+  loadIssueConfirmationMap,
+  buildIssueConfirmationStats,
+} from '../services/confirmationSummary.js';
+import {
+  isMissingFvrTableError,
+  listFallbackVerificationRequests,
+  enrichFallbackVerificationRequests,
+  createFallbackVerificationRequest,
+} from '../services/verificationRequestStore.js';
 
 const router = express.Router();
 
@@ -131,56 +141,13 @@ router.get('/', requireSupabase, optionalAuth, async (req, res, next) => {
     if (error) throw error;
 
     const issueRows = Array.isArray(data) ? data : [];
-    const distinctReportersByIssue = new Map();
-    const submissionCountByIssue = new Map();
+    const issueIds = issueRows.map((i) => i.id).filter(Boolean);
+    const confirmationMap = await loadIssueConfirmationMap(issueIds, supabaseAdmin);
 
-    if (issueRows.length > 0 && supabaseAdmin) {
-      const issueIds = issueRows.map((i) => i.id).filter(Boolean);
-      try {
-        const { data: reportSummaryRows, error: repSumErr } = await supabaseAdmin
-          .from('reports')
-          .select('master_issue_id, reporter_id')
-          .in('master_issue_id', issueIds);
-
-        if (!repSumErr && Array.isArray(reportSummaryRows)) {
-          for (const row of reportSummaryRows) {
-            if (!row?.master_issue_id) continue;
-            submissionCountByIssue.set(
-              row.master_issue_id,
-              (submissionCountByIssue.get(row.master_issue_id) || 0) + 1
-            );
-            const reporterId =
-              typeof row.reporter_id === 'string' ? row.reporter_id.trim() : row.reporter_id;
-            if (!reporterId) continue;
-            if (!distinctReportersByIssue.has(row.master_issue_id)) {
-              distinctReportersByIssue.set(row.master_issue_id, new Set());
-            }
-            distinctReportersByIssue.get(row.master_issue_id).add(reporterId);
-          }
-        }
-      } catch {
-        // Keep issue list intact even if aggregate confirmation lookup fails
-      }
-    }
-
-    const enrichedIssues = issueRows.map((issue) => {
-      const distinctCount = distinctReportersByIssue.has(issue.id)
-        ? distinctReportersByIssue.get(issue.id).size
-        : 0;
-      const fallbackCount = submissionCountByIssue.get(issue.id) || 0;
-      const reportCount = Number(issue.report_count ?? fallbackCount);
-      const eligibleForGovReview =
-        issue.status === 'community_verification'
-          ? distinctCount >= 2
-          : issue.status !== 'rejected_with_reason';
-
-      return {
-        ...issue,
-        report_count: reportCount,
-        distinct_citizen_confirmations: distinctCount,
-        eligible_for_government_review: eligibleForGovReview,
-      };
-    });
+    const enrichedIssues = issueRows.map((issue) => ({
+      ...issue,
+      ...buildIssueConfirmationStats(issue, confirmationMap),
+    }));
 
     return sendSuccess(res, 'Master issues retrieved', {
       issues: enrichedIssues,
@@ -271,32 +238,9 @@ router.get('/:id', requireSupabase, optionalAuth, async (req, res, next) => {
         issueRow.work_orders = [];
       }
 
-      // Load aggregate distinct citizen confirmation count (without exposing reporter PII to non-officials)
-      try {
-        const { data: thresholdRows, error: thresholdErr } = await supabaseAdmin
-          .from('reports')
-          .select('id, reporter_id')
-          .eq('master_issue_id', issueRow.id);
-        if (!thresholdErr && Array.isArray(thresholdRows)) {
-          const distinctCount = new Set(
-            thresholdRows
-              .map((r) => r?.reporter_id)
-              .filter((id) => (typeof id === 'string' ? id.trim().length > 0 : Boolean(id)))
-          ).size;
-          issueRow.distinct_citizen_confirmations = distinctCount;
-          issueRow.eligible_for_government_review =
-            issueRow.status === 'community_verification'
-              ? distinctCount >= 2
-              : issueRow.status !== 'rejected_with_reason';
-          if (issueRow.report_count == null) {
-            issueRow.report_count = thresholdRows.length;
-          }
-        }
-      } catch {
-        issueRow.distinct_citizen_confirmations = 0;
-        issueRow.eligible_for_government_review =
-          issueRow.status !== 'community_verification' && issueRow.status !== 'rejected_with_reason';
-      }
+      // Load aggregate distinct citizen confirmation & community vote counts (without exposing reporter PII)
+      const confirmationMap = await loadIssueConfirmationMap([issueRow.id], supabaseAdmin);
+      Object.assign(issueRow, buildIssueConfirmationStats(issueRow, confirmationMap));
 
       return issueRow;
     };
@@ -383,7 +327,7 @@ router.get('/:id', requireSupabase, optionalAuth, async (req, res, next) => {
           .order('created_at', { ascending: false })
           .then(async (r) => {
             if (r.error && ['42703', 'PGRST200', 'PGRST204'].includes(r.error.code)) {
-              return supabaseAdmin
+              const fb = await supabaseAdmin
                 .from('field_verification_requests')
                 .select(`
                   *,
@@ -395,6 +339,25 @@ router.get('/:id', requireSupabase, optionalAuth, async (req, res, next) => {
                 `)
                 .eq('master_issue_id', issue.id)
                 .order('created_at', { ascending: false });
+              if (fb.error && ['42703', 'PGRST200', 'PGRST204'].includes(fb.error.code)) {
+                return supabaseAdmin
+                  .from('field_verification_requests')
+                  .select('*')
+                  .eq('master_issue_id', issue.id)
+                  .order('created_at', { ascending: false });
+              }
+              return fb;
+            }
+            return r;
+          })
+          .then(async (r) => {
+            if (r.error && isMissingFvrTableError(r.error)) {
+              const fbRaw = await listFallbackVerificationRequests(supabaseAdmin, {
+                masterIssueId: issue.id,
+                includeClosed: true,
+              });
+              const fbEnriched = await enrichFallbackVerificationRequests(supabaseAdmin, fbRaw);
+              return { data: fbEnriched, error: null };
             }
             return r;
           }),
@@ -417,7 +380,15 @@ router.get('/:id', requireSupabase, optionalAuth, async (req, res, next) => {
 
       linkedReports = rptsRes.status === 'fulfilled' ? rptsRes.value.data || [] : [];
       evidenceAnalysis = evRes.status === 'fulfilled' ? evRes.value.data || [] : [];
-      verificationRequests = fvRes.status === 'fulfilled' ? fvRes.value.data || [] : [];
+      verificationRequests = (fvRes.status === 'fulfilled' ? fvRes.value.data || [] : []).map((vr) => ({
+        ...vr,
+        inspection:
+          vr.inspection ||
+          (issue.inspections || []).find(
+            (ins) => ins.id === vr.inspection_id || ins.verification_request_id === vr.id
+          ) ||
+          null,
+      }));
       auditHistory = auditsRes.status === 'fulfilled' ? auditsRes.value.data || [] : [];
       repairRequests = rrRes.status === 'fulfilled' ? rrRes.value.data || [] : [];
     }
@@ -483,41 +454,10 @@ router.post(
       if (!issue) throw new AppError('Master issue not found', 404);
 
       if (parsed.decision === 'verify' && issue.status === 'community_verification') {
-        const { data: confirmRows, error: confirmErr } = await supabaseAdmin
-          .from('reports')
-          .select('id, reporter_id')
-          .eq('master_issue_id', issueId);
-        if (confirmErr) {
-          console.error(
-            '[Issues][Verify] Linked confirmation lookup failed:',
-            JSON.stringify({
-              correlationId: req.requestId || null,
-              route: req.originalUrl,
-              operation: 'SELECT reports (distinct confirmations)',
-              code: confirmErr.code || null,
-              message: confirmErr.message || null,
-              details: confirmErr.details || null,
-              hint: confirmErr.hint || null,
-            })
-          );
-          const appErr = new AppError(
-            `Failed to verify citizen confirmations (${confirmErr.code || 'DB_ERROR'}).`,
-            500,
-            { code: confirmErr.code || null },
-            'SELECT reports (distinct confirmations)'
-          );
-          appErr.pgDetails = confirmErr.details || null;
-          appErr.hint = confirmErr.hint || null;
-          throw appErr;
-        }
+        const confMap = await loadIssueConfirmationMap([issueId], supabaseAdmin);
+        const stats = buildIssueConfirmationStats(issue, confMap);
 
-        const distinctCount = new Set(
-          (confirmRows || [])
-            .map((r) => r?.reporter_id)
-            .filter((id) => (typeof id === 'string' ? id.trim().length > 0 : Boolean(id)))
-        ).size;
-
-        if (distinctCount < 2) {
+        if (!stats.eligible_for_government_review) {
           throw new AppError(
             'Cannot verify this incident yet: at least 2 distinct citizen confirmations are required before government review and approval.',
             400
@@ -733,13 +673,16 @@ router.get(
   async (req, res, next) => {
     try {
       const reqWorkers = req.query.required_workers ? Number(req.query.required_workers) : null;
+      const departmentId = req.query.department_id ? String(req.query.department_id).trim() : null;
       const result = await loadRecommendationsForIssue(req.params.id, {
         requiredWorkers: reqWorkers,
+        departmentId: departmentId || null,
       });
       return sendSuccess(res, 'Intelligent staff recommendations retrieved', {
         issue_id: result.issue.id,
         issue_code: result.issue.issue_code,
-        department: result.issue.department || null,
+        department: result.target_department || result.issue.department || null,
+        issue_department: result.issue.department || null,
         jurisdiction: result.issue.jurisdiction || { name: result.issue.ward || result.issue.locality },
         workflow_a_team_leaders: result.workflow_a_team_leaders,
         workflow_b_field_engineers: result.workflow_b_field_engineers,
@@ -842,6 +785,7 @@ router.post(
       const outcome = await withStaffAssignmentLock(lockKeys, async () => {
         const recs = await loadRecommendationsForIssue(issueId, {
           requiredWorkers: parsed.required_workers || null,
+          departmentId: parsed.department_id || null,
         });
         const issue = recs.issue;
 
@@ -890,6 +834,13 @@ router.post(
           allowReassignment: parsed.allow_reassignment,
           reassignmentReason: parsed.reassignment_reason,
         });
+
+        if (parsed.department_id && parsed.department_id !== issue.department_id) {
+          await supabaseAdmin
+            .from('master_issues')
+            .update({ department_id: parsed.department_id })
+            .eq('id', issueId);
+        }
 
         const requiredWorkers = workflowA.required_workers;
         const assignedWorkerIds = candidate.eligible_workers
@@ -982,18 +933,33 @@ router.post(
             .single();
 
           if (insErr && ['42703', 'PGRST204', '23502', '42P01', 'PGRST205'].includes(insErr.code)) {
-            throw new AppError(
-              'Database schema requires pending staff-verification migrations (003/009/014) to store Team Leader verification assignments, or use Save as Pending Assignment.',
-              503,
-              { code: insErr.code },
-              'INSERT field_verification_requests'
+            reqRow = await createFallbackVerificationRequest(
+              supabaseAdmin,
+              req.profile,
+              {
+                master_issue_id: issueId,
+                requested_by: req.profile.id,
+                assignment_kind: 'verification',
+                team_id: candidate.team_id,
+                team_leader_id: candidate.leader_id,
+                required_workers: requiredWorkers,
+                assigned_worker_ids: assignedWorkerIds,
+                reason: parsed.reason,
+                instructions: parsed.instructions || parsed.reason,
+                deadline: parsed.deadline || null,
+                status: 'assigned',
+                recommendation_snapshot: recommendationSnapshot,
+                audit_reason: parsed.reassignment_reason || parsed.reason,
+              },
+              dupResult.hasConflicts ? 'STAFF_VERIFICATION_REASSIGNED' : 'STAFF_ASSIGNED_PROCEED_VERIFICATION'
             );
+          } else {
+            if (insErr) throw insErr;
+            if (!insertedReq?.id) {
+              throw new AppError('Team Leader assignment was not persisted.', 500, null, 'INSERT field_verification_requests');
+            }
+            reqRow = insertedReq;
           }
-          if (insErr) throw insErr;
-          if (!insertedReq?.id) {
-            throw new AppError('Team Leader assignment was not persisted.', 500, null, 'INSERT field_verification_requests');
-          }
-          reqRow = insertedReq;
 
           // Commit reserved workers, leader active assignment counter, and team active jobs counter
           if (assignedWorkerIds.length > 0) {
@@ -1149,7 +1115,9 @@ router.post(
       }
 
       const outcome = await withStaffAssignmentLock([`issue:${issueId}`, `eng:${parsed.engineer_id}`], async () => {
-        const recs = await loadRecommendationsForIssue(issueId);
+        const recs = await loadRecommendationsForIssue(issueId, {
+          departmentId: parsed.department_id || null,
+        });
         const issue = recs.issue;
         const workflowB = recs.workflow_b_field_engineers;
         const candidate = [...workflowB.eligible, ...workflowB.ineligible].find(
@@ -1175,6 +1143,13 @@ router.post(
           allowReassignment: parsed.allow_reassignment,
           reassignmentReason: parsed.reassignment_reason,
         });
+
+        if (parsed.department_id && parsed.department_id !== issue.department_id) {
+          await supabaseAdmin
+            .from('master_issues')
+            .update({ department_id: parsed.department_id })
+            .eq('id', issueId);
+        }
 
         const recommendationSnapshot = {
           score: candidate.recommendation_score,
@@ -1269,19 +1244,32 @@ router.post(
             insertedReq = retry.data;
             insErr = retry.error;
           }
-          if (insErr && ['42P01', 'PGRST205'].includes(insErr.code)) {
-            throw new AppError(
-              'Field verification requests table is not yet initialized in Supabase (apply migrations 003, 009, 014). Use Save as Pending Assignment in the meantime.',
-              503,
-              { code: insErr.code },
-              'INSERT field_verification_requests'
+          if (insErr && isMissingFvrTableError(insErr)) {
+            reqRow = await createFallbackVerificationRequest(
+              supabaseAdmin,
+              req.profile,
+              {
+                master_issue_id: issueId,
+                requested_by: req.profile.id,
+                engineer_id: candidate.engineer_id,
+                assignment_kind: 'additional_info',
+                requested_info_details: parsed.requested_info_details,
+                reason: parsed.requested_info_details,
+                instructions: parsed.instructions || parsed.requested_info_details,
+                deadline: parsed.deadline || null,
+                status: 'assigned',
+                recommendation_snapshot: recommendationSnapshot,
+                audit_reason: parsed.reassignment_reason || parsed.requested_info_details,
+              },
+              dupResult.hasConflicts ? 'ADDITIONAL_INFO_REASSIGNED' : 'STAFF_ASSIGNED_ADDITIONAL_INFO'
             );
+          } else {
+            if (insErr) throw insErr;
+            if (!insertedReq?.id) {
+              throw new AppError('Field Engineer assignment was not persisted.', 500, null, 'INSERT field_verification_requests');
+            }
+            reqRow = insertedReq;
           }
-          if (insErr) throw insErr;
-          if (!insertedReq?.id) {
-            throw new AppError('Field Engineer assignment was not persisted.', 500, null, 'INSERT field_verification_requests');
-          }
-          reqRow = insertedReq;
 
           await incrementProfileActiveAssignments(candidate.engineer_id);
 
@@ -1307,7 +1295,11 @@ router.post(
           message: `Requested info: ${parsed.requested_info_details}`,
           type: 'verification',
           related_issue_id: issueId,
-          metadata: { action_url: '/engineer', assignment_id: reqRow.id, assignment_kind: 'additional_info' },
+          metadata: {
+            action_url: `/engineer?request=${reqRow.id}`,
+            assignment_id: reqRow.id,
+            assignment_kind: 'additional_info',
+          },
         });
 
         await notifyLinkedCitizens(supabaseAdmin, issueId, {

@@ -4,6 +4,7 @@ import GovShell from './GovShell';
 import MapPicker from '../../components/MapPicker';
 import JurisdictionMap from '../../components/JurisdictionMap';
 import api from '../../services/api';
+import { useRealtimeRefresh } from '../../contexts/RealtimeContext';
 import { DemoBadge } from '../../components/StatusBadge';
 
 export default function GovMapPage() {
@@ -23,12 +24,23 @@ export default function GovMapPage() {
       .catch(() => setOverlay(null));
   }, []);
 
-  useEffect(() => {
+  const loadMapIssues = () => {
     const params = new URLSearchParams({ limit: '100' });
     if (categoryId) params.append('category_id', categoryId);
     if (priority) params.append('priority_level', priority);
     api.get(`/issues?${params.toString()}`).then((res) => setIssues(res.data.data.issues || []));
+  };
+
+  useEffect(() => {
+    loadMapIssues();
   }, [categoryId, priority]);
+
+  useRealtimeRefresh(
+    ['master_issues', 'reports', 'community_verification_votes'],
+    loadMapIssues,
+    [categoryId, priority],
+    { debounceMs: 350 }
+  );
 
   return (
     <GovShell

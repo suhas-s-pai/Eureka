@@ -4,6 +4,7 @@ import { useSearchParams } from 'react-router-dom';
 import { Search, Eye, ChevronLeft, ChevronRight } from 'lucide-react';
 import GovShell from './GovShell';
 import api from '../../services/api';
+import { useRealtime, useRealtimeRefresh } from '../../contexts/RealtimeContext';
 import { useToast } from '../../contexts/ToastContext';
 import {
   PriorityBadge,
@@ -16,18 +17,21 @@ import ComplaintDetailModal from '../../components/government/ComplaintDetailMod
 
 export default function IssueManagementPage() {
   const toast = useToast();
+  const { isConnected } = useRealtime();
   const [searchParams, setSearchParams] = useSearchParams();
   const [issues, setIssues] = useState([]);
   const [categories, setCategories] = useState([]);
+  const [departments, setDepartments] = useState([]);
   const [pagination, setPagination] = useState({ page: 1, totalPages: 1, total: 0 });
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('');
+  const [departmentFilter, setDepartmentFilter] = useState('');
   const [loading, setLoading] = useState(true);
   const [detail, setDetail] = useState(null);
 
-  const loadIssues = (page = 1) => {
-    setLoading(true);
+  const loadIssues = (page = 1, silent = false) => {
+    if (!silent) setLoading(true);
 
     const params = new URLSearchParams({
       page: String(page),
@@ -37,6 +41,7 @@ export default function IssueManagementPage() {
     if (search.trim()) params.append('search', search.trim());
     if (statusFilter) params.append('status', statusFilter);
     if (categoryFilter) params.append('category_id', categoryFilter);
+    if (departmentFilter) params.append('department_id', departmentFilter);
 
     api
       .get(`/issues?${params.toString()}`)
@@ -50,8 +55,12 @@ export default function IssueManagementPage() {
           }
         );
       })
-      .catch((err) => toast.error(err.message))
-      .finally(() => setLoading(false));
+      .catch((err) => {
+        if (!silent) toast.error(err.message);
+      })
+      .finally(() => {
+        if (!silent) setLoading(false);
+      });
   };
 
   useEffect(() => {
@@ -59,11 +68,44 @@ export default function IssueManagementPage() {
       .get('/reference/categories')
       .then((res) => setCategories(res.data.data.categories || []))
       .catch(() => {});
+    api
+      .get('/reference/departments')
+      .then((res) => setDepartments(res.data.data.departments || []))
+      .catch(() => {});
   }, []);
 
   useEffect(() => {
-    loadIssues(1);
-  }, [statusFilter, categoryFilter]);
+    loadIssues(1, false);
+  }, [statusFilter, categoryFilter, departmentFilter]);
+
+  useEffect(() => {
+    if (!isConnected) {
+      const fallbackTimer = setInterval(() => loadIssues(pagination.page || 1, true), 45000);
+      return () => clearInterval(fallbackTimer);
+    }
+    return undefined;
+  }, [isConnected, pagination.page, statusFilter, categoryFilter, departmentFilter, search]);
+
+  useRealtimeRefresh(
+    [
+      'master_issues',
+      'reports',
+      'community_verification_votes',
+      'community_validations',
+      'inspections',
+      'work_orders',
+      'field_verification_requests',
+      'audit_logs',
+    ],
+    () => {
+      loadIssues(pagination.page || 1, true);
+      if (detail?.issue?.id) {
+        openDetail(detail.issue.id);
+      }
+    },
+    [pagination.page, statusFilter, categoryFilter, search, detail?.issue?.id],
+    { debounceMs: 300 }
+  );
 
   const openDetail = async (id) => {
     try {
@@ -142,6 +184,20 @@ export default function IssueManagementPage() {
             </select>
 
             <select
+              aria-label="Filter by department"
+              className="input-field w-auto"
+              value={departmentFilter}
+              onChange={(e) => setDepartmentFilter(e.target.value)}
+            >
+              <option value="">All Departments</option>
+              {departments.map((d) => (
+                <option key={d.id} value={d.id}>
+                  {d.name}
+                </option>
+              ))}
+            </select>
+
+            <select
               aria-label="Filter by status"
               className="input-field w-auto"
               value={statusFilter}
@@ -215,7 +271,10 @@ export default function IssueManagementPage() {
 
                   <p className="text-xs text-emerald-100/90">
                     {i.report_count ?? 1} citizen submissions •{' '}
-                    {i.distinct_citizen_confirmations ?? 0} distinct confirmations
+                    <span className="font-semibold text-emerald-300">
+                      {Math.min(2, i.community_approval_count ?? 0)}/2
+                    </span>{' '}
+                    confirmations
                   </p>
 
                   <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
@@ -307,7 +366,9 @@ export default function IssueManagementPage() {
                         </p>
                         <p className="mt-0.5 text-[11px] text-emerald-200/80">
                           {i.report_count ?? 1} submissions •{' '}
-                          {i.distinct_citizen_confirmations ?? 0} distinct
+                          <span className="font-semibold text-emerald-300">
+                            {Math.min(2, i.community_approval_count ?? 0)}/2
+                          </span>{' '}
                           confirmations
                         </p>
                       </td>

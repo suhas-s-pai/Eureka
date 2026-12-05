@@ -14,6 +14,7 @@ import {
   createAndDispatchNotification,
   notifyFollowedLocationCitizens,
 } from '../services/notificationService.js';
+import { notifyRoleUsers } from '../services/workflowGuards.js';
 import { resolveInfrastructureCategory } from '../services/categoryService.js';
 import {
   suggestResponsibleAuthority,
@@ -592,12 +593,14 @@ router.post('/', authenticate, upload.array('images', 5), async (req, res, next)
     }
 
     // 10b. Notify citizens with saved frequent locations (<= 1 km, respecting preferences & dedupe)
+    // Skip users who already received a Community Verification Required notification for this issue.
     if (targetMasterIssue) {
       await notifyFollowedLocationCitizens({
         masterIssue: targetMasterIssue,
         report,
         reporterId: req.profile.id,
         categoryName: category.name,
+        excludeUserIds: !forwardedToGovernment ? nearbyVerification?.notifiedUserIds || [] : [],
       });
     }
 
@@ -619,6 +622,17 @@ router.post('/', authenticate, upload.array('images', 5), async (req, res, next)
       },
       { fallbackType: 'verification' }
     );
+
+    // 11b. Notify active Government Admins / Department Officers on new incident (deduplicated)
+    if (isNewMasterIssue && !forwardedToGovernment && targetMasterIssue) {
+      await notifyRoleUsers(supabaseAdmin, ['government_admin', 'department_officer'], {
+        title: `New Citizen Report: ${targetMasterIssue.issue_code || report.report_code}`,
+        message: `${category.name} reported near ${parsed.locality || 'Mangalore'} (awaiting community verification).`,
+        type: assessment?.is_emergency ? 'emergency' : 'info',
+        relatedIssueId: masterIssueId,
+        metadata: { action_url: `/gov/issues?issue=${masterIssueId}` },
+      });
+    }
 
     const { error: routingPersistError } = await persistRoutingRecord(supabaseAdmin, {
       suggestion: routing,

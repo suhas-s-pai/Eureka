@@ -222,7 +222,13 @@ export default function RoleRequestPage() {
                   <p className="font-semibold text-white">
                     {latestEngApp.application_code} • {latestEngApp.qualification}
                   </p>
-                  <p className="mt-0.5 text-emerald-200/75">{latestEngApp.specialization}</p>
+                  <p className="mt-0.5 text-emerald-200/75">
+                    <strong>Specialization:</strong> {latestEngApp.specialization}
+                  </p>
+                  <p className="mt-0.5 text-sky-300">
+                    <strong>Assigned Department:</strong>{' '}
+                    {profile?.department?.name || 'Unassigned (Pending Admin Assignment)'}
+                  </p>
                   {(latestEngApp.rejection_reason || latestEngApp.government_feedback) && (
                     <p className="mt-1.5 text-amber-200">
                       <strong>Remarks:</strong> {latestEngApp.rejection_reason || latestEngApp.government_feedback}

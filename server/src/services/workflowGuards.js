@@ -1,5 +1,10 @@
 import { AppError } from '../utils/apiResponse.js';
 import { createAndDispatchNotification } from './notificationService.js';
+import {
+  isMissingFvrTableError,
+  listFallbackVerificationRequests,
+  updateFallbackVerificationRequest,
+} from './verificationRequestStore.js';
 
 export const ACTIVE_REPAIR_REQUEST_STATUSES = [
   'pending_team_response',
@@ -213,22 +218,39 @@ export async function inspectActiveAssignments(db, masterIssueId) {
     // Graceful fallback if migration 010 table is not yet applied
   }
 
-  const { data: activeVerificationRequests } = await db
+  let fvrList = [];
+  let verificationRequestsSchemaMissing = false;
+  const { data: activeVerificationRequests, error: fvErr } = await db
     .from('field_verification_requests')
     .select('id, request_code, status')
     .eq('master_issue_id', masterIssueId)
     .in('status', ACTIVE_VERIFICATION_REQUEST_STATUSES);
 
-  const { data: activeWorkOrders } = await db
+  if (fvErr && isMissingFvrTableError(fvErr)) {
+    verificationRequestsSchemaMissing = true;
+    fvrList = await listFallbackVerificationRequests(db, {
+      masterIssueId,
+      includeClosed: false,
+    });
+  } else if (fvErr) {
+    throw fvErr;
+  } else {
+    fvrList = activeVerificationRequests || [];
+  }
+
+  const { data: activeWorkOrders, error: woErr } = await db
     .from('work_orders')
     .select('id, work_order_code, status')
     .eq('master_issue_id', masterIssueId)
     .in('status', ACTIVE_WORK_ORDER_STATUSES);
 
+  if (woErr) throw woErr;
+
   return {
     activeRepairRequests,
-    activeVerificationRequests: activeVerificationRequests || [],
+    activeVerificationRequests: fvrList,
     activeWorkOrders: activeWorkOrders || [],
+    verificationRequestsSchemaMissing,
   };
 }
 
@@ -238,8 +260,12 @@ export async function checkAndHandleActiveAssignments({
   allowReassignment = false,
   reassignmentReason = '',
 }) {
-  const { activeRepairRequests, activeVerificationRequests, activeWorkOrders } =
-    await inspectActiveAssignments(db, masterIssueId);
+  const {
+    activeRepairRequests,
+    activeVerificationRequests,
+    activeWorkOrders,
+    verificationRequestsSchemaMissing,
+  } = await inspectActiveAssignments(db, masterIssueId);
 
   const result = evaluateDuplicateAssignment({
     activeRepairRequests,
@@ -257,17 +283,30 @@ export async function checkAndHandleActiveAssignments({
         .in('id', activeRepairRequests.map((r) => r.id));
     }
     if (activeVerificationRequests.length > 0) {
-      for (const v of activeVerificationRequests) {
-        await releaseAssignmentCapacitySafe(db, v.id);
+      if (verificationRequestsSchemaMissing) {
+        for (const v of activeVerificationRequests) {
+          await updateFallbackVerificationRequest(
+            db,
+            v.id,
+            { status: 'cancelled', government_decision_reason: `Superseded: ${reassignmentReason.trim()}` },
+            null,
+            'VERIFICATION_REQUEST_CANCELLED',
+            `Superseded: ${reassignmentReason.trim()}`
+          );
+        }
+      } else {
+        for (const v of activeVerificationRequests) {
+          await releaseAssignmentCapacitySafe(db, v.id);
+        }
+        await db
+          .from('field_verification_requests')
+          .update({ status: 'cancelled', government_decision_reason: `Superseded: ${reassignmentReason.trim()}` })
+          .in('id', activeVerificationRequests.map((v) => v.id));
       }
-      await db
-        .from('field_verification_requests')
-        .update({ status: 'cancelled', government_decision_reason: `Superseded: ${reassignmentReason.trim()}` })
-        .in('id', activeVerificationRequests.map((v) => v.id));
     }
   }
 
-  return result;
+  return { ...result, verificationRequestsSchemaMissing };
 }
 
 export async function syncLinkedReportsStatus(db, masterIssueId, updates) {
@@ -316,14 +355,18 @@ export async function notifyRoleUsers(db, roles, { title, message, type = 'info'
       .eq('account_status', 'active');
 
     for (const u of users || []) {
-      await createAndDispatchNotification(db, {
-        user_id: u.id,
-        title,
-        message,
-        type,
-        related_issue_id: relatedIssueId,
-        metadata,
-      });
+      await createAndDispatchNotification(
+        db,
+        {
+          user_id: u.id,
+          title,
+          message,
+          type,
+          related_issue_id: relatedIssueId,
+          metadata,
+        },
+        { dedupeByIssueAndTitle: Boolean(relatedIssueId) }
+      );
     }
   } catch (err) {
     console.warn('[WorkflowGuards] Role notification failed:', err?.message);

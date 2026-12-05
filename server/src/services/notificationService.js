@@ -23,6 +23,24 @@ export async function createAndDispatchNotification(dbClient, payload, options =
   if (!db || !payload?.user_id || !payload?.title) return { notification: null, push: null };
 
   const fallbackType = options.fallbackType || 'info';
+  if ((options.dedupeByIssueAndTitle || payload.event_key) && payload.related_issue_id) {
+    try {
+      const { data: dupRow } = await db
+        .from('notifications')
+        .select('id')
+        .eq('user_id', payload.user_id)
+        .eq('related_issue_id', payload.related_issue_id)
+        .eq('title', payload.title)
+        .limit(1)
+        .maybeSingle();
+      if (dupRow?.id) {
+        return { notification: null, push: { sent: 0, skipped: 1, reason: 'duplicate_notification' } };
+      }
+    } catch {
+      // Proceed to insert if dedupe check fails
+    }
+  }
+
   const row = {
     user_id: payload.user_id,
     title: payload.title,

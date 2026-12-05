@@ -1,5 +1,6 @@
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { AuthProvider, GOV_ADMIN_ROLES, WORKER_ROLES, useAuth } from './contexts/AuthContext';
+import { RealtimeProvider } from './contexts/RealtimeContext';
 import { ToastProvider } from './contexts/ToastContext';
 import ProtectedRoute from './routes/ProtectedRoute';
 
@@ -52,8 +53,9 @@ export default function App() {
   return (
     <ToastProvider>
       <AuthProvider>
-        <BrowserRouter>
-          <Routes>
+        <RealtimeProvider>
+          <BrowserRouter>
+            <Routes>
             {/* Interface 1: Public Portal & Auth */}
             <Route path="/" element={<LandingPage />} />
             <Route path="/login" element={<LoginPage />} />
@@ -286,7 +288,8 @@ export default function App() {
 
             <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>
-        </BrowserRouter>
+          </BrowserRouter>
+        </RealtimeProvider>
       </AuthProvider>
     </ToastProvider>
   );

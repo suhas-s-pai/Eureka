@@ -10,6 +10,10 @@ import {
 } from '../services/intelligenceEngine.js';
 import { logAudit } from '../services/auditService.js';
 import { createAndDispatchNotification } from '../services/notificationService.js';
+import {
+  loadIssueConfirmationMap,
+  buildIssueConfirmationStats,
+} from '../services/confirmationSummary.js';
 
 const router = express.Router();
 
@@ -60,40 +64,21 @@ router.get('/queue', authenticate, authorize(...OFFICIAL_ROLES), async (req, res
 
     const rows = Array.isArray(data) ? data : [];
     const issueIds = rows.map((r) => r.id).filter(Boolean);
-    const distinctReportersByIssue = new Map();
-
-    if (issueIds.length > 0) {
-      const { data: repRows } = await supabaseAdmin
-        .from('reports')
-        .select('master_issue_id, reporter_id')
-        .in('master_issue_id', issueIds);
-
-      for (const r of repRows || []) {
-        if (!r?.master_issue_id || !r?.reporter_id) continue;
-        if (!distinctReportersByIssue.has(r.master_issue_id)) {
-          distinctReportersByIssue.set(r.master_issue_id, new Set());
-        }
-        distinctReportersByIssue.get(r.master_issue_id).add(r.reporter_id);
-      }
-    }
+    const confirmationMap = await loadIssueConfirmationMap(issueIds, supabaseAdmin);
 
     const queue = rows.map((item) => {
       const sortedAssessments = (item.latest_assessment || []).sort(
         (a, b) => new Date(b.assessed_at) - new Date(a.assessed_at)
       );
       const latest = sortedAssessments[0] || null;
-      const distinctCount = distinctReportersByIssue.has(item.id)
-        ? distinctReportersByIssue.get(item.id).size
-        : 0;
+      const confStats = buildIssueConfirmationStats(item, confirmationMap);
       const fallbackEval = latest ? null : evaluateIssueIntelligence(item);
       const breakdown = latest?.calculation_breakdown || fallbackEval?.calculation_breakdown || {};
       const reasons = latest?.explanation_reasons || fallbackEval?.explanation_reasons || [];
 
       return {
         ...item,
-        distinct_citizen_confirmations: distinctCount,
-        eligible_for_government_review:
-          item.status === 'community_verification' ? distinctCount >= 2 : true,
+        ...confStats,
         unknown_factors: breakdown.unknown_factors || [],
         emergency_triggers: reasons.filter((r) => String(r).startsWith('Emergency trigger:')),
         latest_assessment: latest

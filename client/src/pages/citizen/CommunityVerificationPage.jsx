@@ -13,7 +13,9 @@ import {
 } from 'lucide-react';
 import CitizenShell from './CitizenShell';
 import api from '../../services/api';
+import { useRealtime, useRealtimeRefresh } from '../../contexts/RealtimeContext';
 import { useToast } from '../../contexts/ToastContext';
+import { dedupeById } from '../../utils/realtimeHelpers';
 import { StatusBadge } from '../../components/StatusBadge';
 import {
   captureCurrentGpsPosition,
@@ -23,6 +25,7 @@ import {
 
 export default function CommunityVerificationPage() {
   const toast = useToast();
+  const { isConnected } = useRealtime();
   const [searchParams] = useSearchParams();
   const highlightedIssueId = searchParams.get('issue');
   const [requests, setRequests] = useState([]);
@@ -32,26 +35,41 @@ export default function CommunityVerificationPage() {
   const [confirmVote, setConfirmVote] = useState(null); // { masterIssueId, decision, title }
   const [submittingId, setSubmittingId] = useState(null);
 
-  const loadData = async () => {
-    setLoading(true);
+  const loadData = async (silent = false) => {
+    if (!silent) setLoading(true);
     try {
       const [reqRes, locRes] = await Promise.all([
         api.get('/community-verification/requests').catch(() => ({ data: { data: { requests: [] } } })),
         getCitizenLocationStatus().catch(() => null),
       ]);
-      setRequests(reqRes.data.data.requests || []);
+      setRequests(dedupeById(reqRes.data.data.requests || []));
       setLocStatus(locRes);
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
 
   useEffect(() => {
-    loadData();
-    const onSync = () => loadData();
+    loadData(false);
+    const onSync = () => loadData(true);
     window.addEventListener('kudla:community-verification-updated', onSync);
     return () => window.removeEventListener('kudla:community-verification-updated', onSync);
   }, []);
+
+  useEffect(() => {
+    if (!isConnected) {
+      const timer = setInterval(() => loadData(true), 25000);
+      return () => clearInterval(timer);
+    }
+    return undefined;
+  }, [isConnected]);
+
+  useRealtimeRefresh(
+    ['community_verification_requests', 'community_verification_votes', 'master_issues', 'notifications', 'followed_locations'],
+    () => loadData(true),
+    [],
+    { debounceMs: 250 }
+  );
 
   const handleUpdateLocation = async () => {
     setUpdatingLoc(true);
@@ -63,7 +81,8 @@ export default function CommunityVerificationPage() {
       const saved = await saveCitizenLocation(coords);
       setLocStatus(saved);
       toast.success('Your GPS location has been updated.');
-      loadData();
+      await loadData(true);
+      window.dispatchEvent(new CustomEvent('kudla:community-verification-updated'));
     } catch (err) {
       toast.error(err.message || 'Could not update your location.');
     } finally {

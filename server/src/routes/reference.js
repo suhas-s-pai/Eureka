@@ -43,7 +43,8 @@ router.get('/departments', requireSupabase, optionalAuth, async (req, res, next)
       .select('*')
       .order('name', { ascending: true });
     if (error) throw error;
-    return sendSuccess(res, 'Departments retrieved', { departments: data || [] });
+    const activeDepartments = (data || []).filter((d) => d.is_active !== false);
+    return sendSuccess(res, 'Departments retrieved', { departments: activeDepartments });
   } catch (err) {
     return next(err);
   }

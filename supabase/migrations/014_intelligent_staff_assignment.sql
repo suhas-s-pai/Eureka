@@ -341,16 +341,22 @@ BEGIN
     );
 
     IF v_issue.jurisdiction_id IS NOT NULL OR NULLIF(trim(concat_ws('', v_issue.ward, v_issue.locality)), '') IS NOT NULL THEN
-        v_juris_ok := (
-            (v_issue.jurisdiction_id IS NOT NULL AND (
-                v_team.jurisdiction_id = v_issue.jurisdiction_id
-                OR v_issue.jurisdiction_id = ANY(COALESCE(v_leader.assigned_jurisdiction_ids, '{}'::uuid[]))
-            ))
-            OR v_coverage_text ~ '(all mangalore|citywide|entire city)'
-            OR (NULLIF(trim(COALESCE(v_juris.name, '')), '') IS NOT NULL AND position(lower(regexp_replace(v_juris.name, '\s+(ward|zone|pvs|village)$', '', 'i')) IN v_coverage_text) > 0)
-            OR (NULLIF(trim(COALESCE(v_issue.ward, '')), '') IS NOT NULL AND position(lower(regexp_replace(v_issue.ward, '\s+(ward|zone|pvs|village)$', '', 'i')) IN v_coverage_text) > 0)
-            OR (NULLIF(trim(COALESCE(v_issue.locality, '')), '') IS NOT NULL AND position(lower(trim(v_issue.locality)) IN v_coverage_text) > 0)
-        );
+        IF v_issue.jurisdiction_id IS NULL
+           AND NULLIF(trim(COALESCE(v_issue.ward, '')), '') IS NULL
+           AND lower(trim(COALESCE(v_issue.locality, ''))) IN ('mangalore', 'mangaluru', 'mangalore city', 'mangaluru city') THEN
+            v_juris_ok := NULLIF(trim(v_coverage_text), '') IS NOT NULL;
+        ELSE
+            v_juris_ok := (
+                (v_issue.jurisdiction_id IS NOT NULL AND (
+                    v_team.jurisdiction_id = v_issue.jurisdiction_id
+                    OR v_issue.jurisdiction_id = ANY(COALESCE(v_leader.assigned_jurisdiction_ids, '{}'::uuid[]))
+                ))
+                OR v_coverage_text ~ '(all mangalore|citywide|entire city)'
+                OR (NULLIF(trim(COALESCE(v_juris.name, '')), '') IS NOT NULL AND position(lower(regexp_replace(v_juris.name, '\s+(ward|zone|pvs|village)$', '', 'i')) IN v_coverage_text) > 0)
+                OR (NULLIF(trim(COALESCE(v_issue.ward, '')), '') IS NOT NULL AND position(lower(regexp_replace(v_issue.ward, '\s+(ward|zone|pvs|village)$', '', 'i')) IN v_coverage_text) > 0)
+                OR (NULLIF(trim(COALESCE(v_issue.locality, '')), '') IS NOT NULL AND position(lower(trim(v_issue.locality)) IN v_coverage_text) > 0)
+            );
+        END IF;
         IF NOT v_juris_ok THEN
             RETURN QUERY SELECT FALSE, 'Jurisdiction mismatch: team/leader does not cover issue location', NULL::UUID, NULL::TEXT, '{}'::uuid[];
             RETURN;
@@ -661,13 +667,19 @@ BEGIN
         concat_ws(' ', v_eng.assigned_jurisdiction, v_eng.locality, v_eng.ward)
     );
     IF v_issue.jurisdiction_id IS NOT NULL OR NULLIF(trim(concat_ws('', v_issue.ward, v_issue.locality)), '') IS NOT NULL THEN
-        v_juris_ok := (
-            (v_issue.jurisdiction_id IS NOT NULL AND v_issue.jurisdiction_id = ANY(COALESCE(v_eng.assigned_jurisdiction_ids, '{}'::uuid[])))
-            OR v_coverage_text ~ '(all mangalore|citywide|entire city)'
-            OR (NULLIF(trim(COALESCE(v_juris.name, '')), '') IS NOT NULL AND position(lower(regexp_replace(v_juris.name, '\s+(ward|zone|pvs|village)$', '', 'i')) IN v_coverage_text) > 0)
-            OR (NULLIF(trim(COALESCE(v_issue.ward, '')), '') IS NOT NULL AND position(lower(regexp_replace(v_issue.ward, '\s+(ward|zone|pvs|village)$', '', 'i')) IN v_coverage_text) > 0)
-            OR (NULLIF(trim(COALESCE(v_issue.locality, '')), '') IS NOT NULL AND position(lower(trim(v_issue.locality)) IN v_coverage_text) > 0)
-        );
+        IF v_issue.jurisdiction_id IS NULL
+           AND NULLIF(trim(COALESCE(v_issue.ward, '')), '') IS NULL
+           AND lower(trim(COALESCE(v_issue.locality, ''))) IN ('mangalore', 'mangaluru', 'mangalore city', 'mangaluru city') THEN
+            v_juris_ok := NULLIF(trim(v_coverage_text), '') IS NOT NULL;
+        ELSE
+            v_juris_ok := (
+                (v_issue.jurisdiction_id IS NOT NULL AND v_issue.jurisdiction_id = ANY(COALESCE(v_eng.assigned_jurisdiction_ids, '{}'::uuid[])))
+                OR v_coverage_text ~ '(all mangalore|citywide|entire city)'
+                OR (NULLIF(trim(COALESCE(v_juris.name, '')), '') IS NOT NULL AND position(lower(regexp_replace(v_juris.name, '\s+(ward|zone|pvs|village)$', '', 'i')) IN v_coverage_text) > 0)
+                OR (NULLIF(trim(COALESCE(v_issue.ward, '')), '') IS NOT NULL AND position(lower(regexp_replace(v_issue.ward, '\s+(ward|zone|pvs|village)$', '', 'i')) IN v_coverage_text) > 0)
+                OR (NULLIF(trim(COALESCE(v_issue.locality, '')), '') IS NOT NULL AND position(lower(trim(v_issue.locality)) IN v_coverage_text) > 0)
+            );
+        END IF;
         IF NOT v_juris_ok THEN
             RETURN QUERY SELECT FALSE, 'Jurisdiction mismatch: engineer does not cover issue location', NULL::UUID, NULL::TEXT;
             RETURN;

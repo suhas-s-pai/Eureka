@@ -19,12 +19,42 @@ import {
   notifyLinkedCitizens,
   notifyTeamMembers,
 } from '../services/workflowGuards.js';
+import {
+  loadRecommendationsForIssue,
+  withStaffAssignmentLock,
+} from '../services/staffRecommendationService.js';
 import { createAndDispatchNotification } from '../services/notificationService.js';
+import {
+  isMissingFvrTableError,
+  listFallbackVerificationRequests,
+  getFallbackVerificationRequestById,
+  enrichFallbackVerificationRequests,
+  createFallbackVerificationRequest,
+  updateFallbackVerificationRequest,
+} from '../services/verificationRequestStore.js';
 
 const router = express.Router();
 
 function isMissingSchemaError(err) {
   return ['42P01', 'PGRST205', 'PGRST200', '42703', 'PGRST204'].includes(err?.code);
+}
+
+async function incrementEngineerAssignmentCount(engineerId) {
+  try {
+    const { data: pRow } = await supabaseAdmin
+      .from('profiles')
+      .select('id, active_assignments_count')
+      .eq('id', engineerId)
+      .single();
+    if (pRow) {
+      await supabaseAdmin
+        .from('profiles')
+        .update({ active_assignments_count: Number(pRow.active_assignments_count || 0) + 1 })
+        .eq('id', engineerId);
+    }
+  } catch {
+    // Graceful no-op when migration 014 active_assignments_count column is absent
+  }
 }
 
 async function resolveEngineerAvailability(engineerId) {
@@ -230,11 +260,38 @@ router.get('/requests', authenticate, authorize(...OFFICIAL_ROLES), async (req, 
       error = retry.error;
     }
 
+    if (error && ['42703', 'PGRST200', 'PGRST204'].includes(error.code)) {
+      let baseQuery = db
+        .from('field_verification_requests')
+        .select('*')
+        .order('created_at', { ascending: false });
+
+      if ([ROLES.FIELD_INSPECTOR, ROLES.ENGINEER].includes(req.profile.role)) {
+        baseQuery = baseQuery.eq('engineer_id', req.profile.id);
+      } else if ([ROLES.CONTRACTOR, ROLES.MAINTENANCE_SUPERVISOR].includes(req.profile.role)) {
+        baseQuery = baseQuery.eq('team_leader_id', req.profile.id);
+      }
+
+      const retryBase = await baseQuery;
+      data = retryBase.data;
+      error = retryBase.error;
+    }
+
     if (error && isMissingSchemaError(error)) {
-      return sendSuccess(res, 'Field verification requests schema not yet initialized', {
-        requests: [],
+      const fbFilters = { includeClosed: true };
+      if ([ROLES.FIELD_INSPECTOR, ROLES.ENGINEER].includes(req.profile.role)) {
+        fbFilters.engineerId = req.profile.id;
+      } else if ([ROLES.CONTRACTOR, ROLES.MAINTENANCE_SUPERVISOR].includes(req.profile.role)) {
+        fbFilters.teamLeaderId = req.profile.id;
+      }
+      const fallbackRaw = await listFallbackVerificationRequests(supabaseAdmin, fbFilters);
+      const fallbackRequests = await enrichFallbackVerificationRequests(supabaseAdmin, fallbackRaw);
+      return sendSuccess(res, 'Verification requests retrieved (audit-ledger fallback active)', {
+        requests: fallbackRequests,
         schema_ready: false,
-        warning: 'Field verification requests table (migration 009) is not yet initialized in Supabase.',
+        storage_mode: 'audit_ledger_fallback',
+        warning:
+          'Field verification requests are persisted in audit_logs fallback until supabase/migrations/016_repair_field_verification_and_staff_workflow.sql is run.',
       });
     }
     if (error) throw error;
@@ -267,6 +324,7 @@ router.post(
       const {
         master_issue_id,
         engineer_id,
+        department_id,
         reason,
         instructions,
         deadline,
@@ -274,114 +332,200 @@ router.post(
         allow_reassignment = false,
         reassignment_reason = '',
       } = req.body;
-      if (!master_issue_id || !engineer_id || !reason) {
-        throw new AppError('master_issue_id, engineer_id, and reason are required', 400);
+      if (!master_issue_id || !engineer_id || !reason || String(reason).trim().length < 3) {
+        throw new AppError('master_issue_id, engineer_id, and reason (min 3 characters) are required', 400);
       }
 
-      const { engineer: eng, availability } = await resolveEngineerAvailability(engineer_id);
+      const trimmedReason = String(reason).trim();
+      const trimmedInstructions = instructions ? String(instructions).trim() : null;
+      const targetDeptOverride = department_id ? String(department_id).trim() : null;
 
-      if (!eng) throw new AppError('Field engineer not found', 404);
-      if (eng.account_status !== 'active') {
-        throw new AppError(`Cannot assign: engineer account is ${eng.account_status}`, 400);
-      }
-      if (availability === 'unavailable') {
-        throw new AppError(`Cannot assign: ${eng.full_name} is marked Unavailable.`, 400);
-      }
-      if (availability === 'busy' && !allow_reassignment) {
-        throw new AppError(`Cannot assign: ${eng.full_name} is currently Busy with active inspections.`, 409);
-      }
+      const outcome = await withStaffAssignmentLock([`issue:${master_issue_id}`, `eng:${engineer_id}`], async () => {
+        const [{ engineer: resolvedEng, availability }, recs] = await Promise.all([
+          resolveEngineerAvailability(engineer_id),
+          loadRecommendationsForIssue(master_issue_id, { departmentId: targetDeptOverride || null }),
+        ]);
 
-      const { data: issue } = await supabaseAdmin
-        .from('master_issues')
-        .select('id, issue_code, title, category:issue_categories(slug, name)')
-        .eq('id', master_issue_id)
-        .single();
+        const issue = recs.issue;
+        const workflowB = recs.workflow_b_field_engineers;
+        const candidate = [...workflowB.eligible, ...workflowB.ineligible].find(
+          (c) => c.engineer_id === engineer_id
+        );
 
-      if (!issue) throw new AppError('Master issue not found', 404);
+        const eng =
+          resolvedEng ||
+          (candidate ? { id: candidate.engineer_id, full_name: candidate.full_name, account_status: 'active' } : null);
+        if (!eng) throw new AppError('Field engineer not found', 404);
+        if (eng.account_status !== 'active') {
+          throw new AppError(`Cannot assign: engineer account is ${eng.account_status}`, 400);
+        }
+        if (availability === 'unavailable') {
+          throw new AppError(`Cannot assign: ${eng.full_name} is marked Unavailable.`, 400);
+        }
+        if (availability === 'busy' && !allow_reassignment) {
+          throw new AppError(`Cannot assign: ${eng.full_name} is currently Busy with active inspections.`, 409);
+        }
 
-      const dupResult = await checkAndHandleActiveAssignments({
-        db: supabaseAdmin,
-        masterIssueId: master_issue_id,
-        allowReassignment: Boolean(allow_reassignment),
-        reassignmentReason: reassignment_reason,
-      });
+        if (candidate && !candidate.eligible) {
+          const onlyConflictInel =
+            allow_reassignment &&
+            candidate.failure_reasons.every((r) => r.includes('capacity') || r.includes('Availability'));
+          if (!onlyConflictInel) {
+            const isCap = candidate.failure_reasons.some(
+              (r) => r.includes('capacity') || r.includes('Availability')
+            );
+            throw new AppError(
+              `Cannot assign Field Engineer: ${candidate.failure_reasons.join('; ')}`,
+              isCap ? 409 : 400
+            );
+          }
+        }
 
-      const { data: reqRow, error } = await supabaseAdmin
-        .from('field_verification_requests')
-        .insert({
-          master_issue_id,
-          requested_by: req.profile.id,
-          engineer_id,
-          reason,
-          instructions: instructions || null,
-          deadline: deadline || null,
-          status: 'assigned',
-        })
-        .select('*')
-        .single();
+        const dupResult = await checkAndHandleActiveAssignments({
+          db: supabaseAdmin,
+          masterIssueId: master_issue_id,
+          allowReassignment: Boolean(allow_reassignment),
+          reassignmentReason: reassignment_reason,
+        });
 
-      if (error) throw error;
+        if (targetDeptOverride && targetDeptOverride !== issue.department_id) {
+          await supabaseAdmin
+            .from('master_issues')
+            .update({ department_id: targetDeptOverride })
+            .eq('id', master_issue_id);
+        }
 
-      const isPotholePath = execution_path === 'field_engineer' || issue.category?.slug === 'roads-potholes';
-      const nextIssueStatus = isPotholePath ? 'inspection_assigned' : 'awaiting_verification';
+        let reqRow = null;
+        let { data: insertedReq, error: insErr } = await supabaseAdmin
+          .from('field_verification_requests')
+          .insert({
+            master_issue_id,
+            requested_by: req.profile.id,
+            engineer_id,
+            assignment_kind: 'verification',
+            reason: trimmedReason,
+            instructions: trimmedInstructions,
+            deadline: deadline || null,
+            status: 'assigned',
+            capacity_reserved: true,
+            capacity_released_at: null,
+          })
+          .select('*')
+          .single();
 
-      const issueUpdatePayload = {
-        status: nextIssueStatus,
-        ...(isPotholePath
-          ? {
-              execution_path: 'field_engineer',
-              execution_path_selected_by: req.profile.id,
-              execution_path_selected_at: new Date().toISOString(),
-            }
-          : {}),
-      };
+        // Fallback if migration 014 columns (assignment_kind, capacity_reserved) aren't in schema cache yet
+        if (insErr && ['42703', 'PGRST204'].includes(insErr.code)) {
+          const retry = await supabaseAdmin
+            .from('field_verification_requests')
+            .insert({
+              master_issue_id,
+              requested_by: req.profile.id,
+              engineer_id,
+              reason: trimmedReason,
+              instructions: trimmedInstructions,
+              deadline: deadline || null,
+              status: 'assigned',
+            })
+            .select('*')
+            .single();
+          insertedReq = retry.data;
+          insErr = retry.error;
+        }
 
-      const { error: updErr } = await supabaseAdmin
-        .from('master_issues')
-        .update(issueUpdatePayload)
-        .eq('id', master_issue_id);
+        if (insErr && isMissingFvrTableError(insErr)) {
+          reqRow = await createFallbackVerificationRequest(
+            supabaseAdmin,
+            req.profile,
+            {
+              master_issue_id,
+              requested_by: req.profile.id,
+              engineer_id,
+              assignment_kind: 'verification',
+              reason: trimmedReason,
+              instructions: trimmedInstructions,
+              deadline: deadline || null,
+              status: 'assigned',
+              audit_reason: reassignment_reason || trimmedReason,
+            },
+            dupResult.hasConflicts ? 'FIELD_ENGINEER_REASSIGNED' : 'FIELD_VERIFICATION_REQUESTED'
+          );
+          insErr = null;
+        } else {
+          if (insErr) throw insErr;
+          reqRow = insertedReq;
+        }
 
-      if (updErr && ['23514', '42703', 'PGRST204'].includes(updErr.code)) {
-        await supabaseAdmin
+        await incrementEngineerAssignmentCount(engineer_id);
+
+        const isPotholePath = execution_path === 'field_engineer' || issue.category?.slug === 'roads-potholes';
+        const nextIssueStatus = isPotholePath ? 'inspection_assigned' : 'awaiting_verification';
+
+        const issueUpdatePayload = {
+          status: nextIssueStatus,
+          ...(targetDeptOverride && targetDeptOverride !== issue.department_id
+            ? { department_id: targetDeptOverride }
+            : {}),
+          ...(isPotholePath
+            ? {
+                execution_path: 'field_engineer',
+                execution_path_selected_by: req.profile.id,
+                execution_path_selected_at: new Date().toISOString(),
+              }
+            : {}),
+        };
+
+        const { error: updErr } = await supabaseAdmin
           .from('master_issues')
-          .update({ status: 'awaiting_verification' })
+          .update(issueUpdatePayload)
           .eq('id', master_issue_id);
-      }
 
-      await syncLinkedReportsStatus(supabaseAdmin, master_issue_id, { status: nextIssueStatus });
+        if (updErr && ['23514', '42703', 'PGRST204'].includes(updErr.code)) {
+          await supabaseAdmin
+            .from('master_issues')
+            .update({ status: 'awaiting_verification' })
+            .eq('id', master_issue_id);
+        }
 
-      await createAndDispatchNotification(supabaseAdmin, {
-        user_id: engineer_id,
-        title: `New Inspection Task Assigned (${reqRow.request_code || 'INS'})`,
-        message: `You have been assigned to inspect ${issue.issue_code} (${issue.title}). Reason: ${reason}`,
-        type: 'verification',
-        related_issue_id: master_issue_id,
-        metadata: { action_url: '/engineer' },
+        await syncLinkedReportsStatus(supabaseAdmin, master_issue_id, { status: nextIssueStatus });
+
+        await createAndDispatchNotification(supabaseAdmin, {
+          user_id: engineer_id,
+          title: `New Inspection Task Assigned (${reqRow.request_code || 'INS'})`,
+          message: `You have been assigned to inspect ${issue.issue_code} (${issue.title}). Reason: ${trimmedReason}`,
+          type: 'verification',
+          related_issue_id: master_issue_id,
+          metadata: {
+            action_url: reqRow?.id ? `/engineer?request=${reqRow.id}` : '/engineer',
+            assignment_id: reqRow?.id || null,
+          },
+        });
+
+        await notifyLinkedCitizens(supabaseAdmin, master_issue_id, {
+          title: `Field Engineer Assigned (${issue.issue_code})`,
+          message: `Field engineer ${eng.full_name} has been assigned to inspect your reported issue on site.`,
+          type: 'verification',
+        });
+
+        await logAudit({
+          user: req.profile,
+          action: dupResult.hasConflicts ? 'FIELD_ENGINEER_REASSIGNED' : 'FIELD_VERIFICATION_REQUESTED',
+          entityType: 'field_verification_request',
+          entityId: reqRow.id,
+          relatedIssueId: master_issue_id,
+          newValue: {
+            engineer_id,
+            engineer_name: eng.full_name,
+            deadline,
+            execution_path: isPotholePath ? 'field_engineer' : 'standard',
+            superseded: dupResult.conflicts,
+          },
+          reason: reassignment_reason || trimmedReason,
+        });
+
+        return { reqRow };
       });
 
-      await notifyLinkedCitizens(supabaseAdmin, master_issue_id, {
-        title: `Field Engineer Assigned (${issue.issue_code})`,
-        message: `Field engineer ${eng.full_name} has been assigned to inspect your reported issue on site.`,
-        type: 'verification',
-      });
-
-      await logAudit({
-        user: req.profile,
-        action: dupResult.hasConflicts ? 'FIELD_ENGINEER_REASSIGNED' : 'FIELD_VERIFICATION_REQUESTED',
-        entityType: 'field_verification_request',
-        entityId: reqRow.id,
-        relatedIssueId: master_issue_id,
-        newValue: {
-          engineer_id,
-          engineer_name: eng.full_name,
-          deadline,
-          execution_path: isPotholePath ? 'field_engineer' : 'standard',
-          superseded: dupResult.conflicts,
-        },
-        reason: reassignment_reason || reason,
-      });
-
-      return sendSuccess(res, 'Field engineer inspection assignment sent', { request: reqRow }, 201);
+      return sendSuccess(res, 'Field engineer inspection assignment sent', { request: outcome.reqRow }, 201);
     } catch (err) {
       return next(err);
     }
@@ -396,12 +540,30 @@ router.post(
   async (req, res, next) => {
     try {
       const db = req.dbClient || supabaseAdmin;
-      const { data: task, error: fetchErr } = await db
+      const { data: nativeTask, error: fetchErr } = await db
         .from('field_verification_requests')
         .select('*')
         .eq('id', req.params.id)
         .single();
 
+      if (fetchErr && isMissingFvrTableError(fetchErr)) {
+        const fbTask = await getFallbackVerificationRequestById(supabaseAdmin, req.params.id);
+        if (!fbTask) throw new AppError('Inspection task not found', 404);
+        if (fbTask.engineer_id !== req.profile.id) {
+          throw new AppError('Access denied: this inspection task is not assigned to you.', 403);
+        }
+        const fbUpdated = await updateFallbackVerificationRequest(
+          supabaseAdmin,
+          fbTask.id,
+          { status: 'in_progress', started_at: fbTask.started_at || new Date().toISOString() },
+          req.profile,
+          'VERIFICATION_REQUEST_IN_PROGRESS',
+          'Field Engineer started inspection'
+        );
+        return sendSuccess(res, 'Inspection started', { request: fbUpdated });
+      }
+
+      const task = nativeTask;
       if (fetchErr || !task) throw new AppError('Inspection task not found', 404);
       if (task.engineer_id !== req.profile.id) {
         throw new AppError('Access denied: this inspection task is not assigned to you.', 403);
@@ -438,13 +600,15 @@ router.patch(
         throw new AppError(`Invalid status transition. Allowed: ${allowedStatuses.join(', ')}`, 400);
       }
 
-      const { data: task, error: fetchErr } = await supabaseAdmin
+      const { data: nativeTask, error: fetchErr } = await supabaseAdmin
         .from('field_verification_requests')
         .select('*')
         .eq('id', req.params.id)
         .single();
 
-      if (fetchErr || !task) throw new AppError('Verification request not found', 404);
+      const useFallback = Boolean(fetchErr && isMissingFvrTableError(fetchErr));
+      const task = useFallback ? await getFallbackVerificationRequestById(supabaseAdmin, req.params.id) : nativeTask;
+      if ((!useFallback && fetchErr) || !task) throw new AppError('Verification request not found', 404);
 
       const isEngRole = [ROLES.FIELD_INSPECTOR, ROLES.ENGINEER].includes(req.profile.role);
       if (isEngRole && task.engineer_id !== req.profile.id) {
@@ -458,22 +622,38 @@ router.patch(
       }
 
       const now = new Date().toISOString();
-      const { data: updated, error } = await supabaseAdmin
-        .from('field_verification_requests')
-        .update({
-          status,
-          government_decision_reason: reason ? String(reason).trim() : task.government_decision_reason,
-          reviewed_by: !isEngRole ? req.profile.id : task.reviewed_by,
-          reviewed_at: !isEngRole ? now : task.reviewed_at,
-        })
-        .eq('id', task.id)
-        .select('*')
-        .single();
-
-      if (error) throw error;
-
-      if (['rejected', 'cancelled'].includes(status)) {
-        await releaseAssignmentCapacitySafe(supabaseAdmin, task.id);
+      let updated = null;
+      if (useFallback) {
+        updated = await updateFallbackVerificationRequest(
+          supabaseAdmin,
+          task.id,
+          {
+            status,
+            government_decision_reason: reason ? String(reason).trim() : task.government_decision_reason,
+            reviewed_by: !isEngRole ? req.profile.id : task.reviewed_by,
+            reviewed_at: !isEngRole ? now : task.reviewed_at,
+          },
+          req.profile,
+          `VERIFICATION_REQUEST_${status.toUpperCase()}`,
+          reason || null
+        );
+      } else {
+        const resUpd = await supabaseAdmin
+          .from('field_verification_requests')
+          .update({
+            status,
+            government_decision_reason: reason ? String(reason).trim() : task.government_decision_reason,
+            reviewed_by: !isEngRole ? req.profile.id : task.reviewed_by,
+            reviewed_at: !isEngRole ? now : task.reviewed_at,
+          })
+          .eq('id', task.id)
+          .select('*')
+          .single();
+        if (resUpd.error) throw resUpd.error;
+        updated = resUpd.data;
+        if (['rejected', 'cancelled'].includes(status)) {
+          await releaseAssignmentCapacitySafe(supabaseAdmin, task.id);
+        }
       }
 
       await logAudit({
@@ -542,7 +722,9 @@ router.post(
         message: `You have been assigned this inspection task. Reason: ${String(reason).trim()}`,
         type: 'verification',
         related_issue_id: task.master_issue_id,
-        metadata: { action_url: '/engineer' },
+        metadata: {
+          action_url: task?.id ? `/engineer?request=${task.id}` : '/engineer',
+        },
       });
 
       await logAudit({
@@ -751,12 +933,16 @@ router.post(
       const db = req.dbClient || supabaseAdmin;
 
       if (parsed.verification_request_id && [ROLES.FIELD_INSPECTOR, ROLES.ENGINEER].includes(req.profile.role)) {
-        const { data: task } = await db
+        const { data: task, error: taskErr } = await db
           .from('field_verification_requests')
           .select('id, engineer_id')
           .eq('id', parsed.verification_request_id)
           .single();
-        if (!task || task.engineer_id !== req.profile.id) {
+        const resolvedTask =
+          taskErr && isMissingFvrTableError(taskErr)
+            ? await getFallbackVerificationRequestById(supabaseAdmin, parsed.verification_request_id)
+            : task;
+        if (!resolvedTask || resolvedTask.engineer_id !== req.profile.id) {
           throw new AppError('Access denied: cannot submit inspection for another engineer task.', 403);
         }
       }
@@ -835,12 +1021,11 @@ router.post(
         .select('*')
         .single();
 
-      if (error && error.code === '42703') {
+      if (error && ['42703', 'PGRST204'].includes(error.code)) {
         const retry = await db
           .from('inspections')
           .insert({
             master_issue_id: parsed.master_issue_id,
-            verification_request_id: parsed.verification_request_id || null,
             inspector_id: req.profile.id,
             inspector_role: req.profile.role,
             inspection_type: parsed.inspection_type,
@@ -850,13 +1035,6 @@ router.post(
             estimated_repair_cost: parsed.estimated_repair_cost ?? null,
             estimated_duration_hours: parsed.estimated_duration_hours ?? null,
             verification_result: verificationResult,
-            inspection_outcome: outcome,
-            actual_latitude: parsed.actual_latitude ?? null,
-            actual_longitude: parsed.actual_longitude ?? null,
-            gps_accuracy_meters: parsed.gps_accuracy_meters ?? null,
-            location_captured_at: parsed.location_captured_at || new Date().toISOString(),
-            reverse_geocoded_address: parsed.reverse_geocoded_address || null,
-            government_review_status: 'pending_verification',
             media_urls: mediaUrls,
           })
           .select('*')
@@ -867,9 +1045,9 @@ router.post(
 
       if (error) throw error;
 
-      // Update task status to report_submitted
+      // Update task status to report_submitted (native table or audit-ledger fallback)
       if (parsed.verification_request_id) {
-        await db
+        const { error: fvUpdErr } = await db
           .from('field_verification_requests')
           .update({
             status: 'report_submitted',
@@ -877,15 +1055,36 @@ router.post(
             inspection_id: inspection.id,
           })
           .eq('id', parsed.verification_request_id);
+        if (fvUpdErr && isMissingFvrTableError(fvUpdErr)) {
+          await updateFallbackVerificationRequest(
+            supabaseAdmin,
+            parsed.verification_request_id,
+            {
+              status: 'report_submitted',
+              submitted_at: new Date().toISOString(),
+              inspection_id: inspection.id,
+              inspection,
+            },
+            req.profile,
+            'VERIFICATION_REQUEST_REPORT_SUBMITTED',
+            parsed.physical_observations
+          );
+        }
       }
 
+      let nextPostSubmitStatus = 'inspection_submitted';
       const { error: issueUpdErr } = await supabaseAdmin
         .from('master_issues')
-        .update({ status: 'inspection_submitted' })
+        .update({ status: nextPostSubmitStatus })
         .eq('id', parsed.master_issue_id);
-      if (!issueUpdErr) {
-        await syncLinkedReportsStatus(supabaseAdmin, parsed.master_issue_id, { status: 'inspection_submitted' });
+      if (issueUpdErr && ['23514', '42703', 'PGRST204'].includes(issueUpdErr.code)) {
+        nextPostSubmitStatus = 'awaiting_verification';
+        await supabaseAdmin
+          .from('master_issues')
+          .update({ status: nextPostSubmitStatus })
+          .eq('id', parsed.master_issue_id);
       }
+      await syncLinkedReportsStatus(supabaseAdmin, parsed.master_issue_id, { status: nextPostSubmitStatus });
 
       // Notify Government Admins
       const { data: admins } = await supabaseAdmin
@@ -901,7 +1100,11 @@ router.post(
           message: `${req.profile.full_name} submitted inspection findings (${outcome.replace(/_/g, ' ')}). Pending Government Verification.`,
           type: 'verification',
           related_issue_id: parsed.master_issue_id,
-          metadata: { action_url: '/gov/inspections' },
+          metadata: {
+            action_url: `/gov/issues?issue=${parsed.master_issue_id}`,
+            verification_request_id: parsed.verification_request_id || null,
+            inspection_id: inspection.id,
+          },
         });
       }
 
@@ -993,7 +1196,7 @@ router.patch(
           if (isApproved || action === 'reject') {
             await releaseAssignmentCapacitySafe(supabaseAdmin, inspection.verification_request_id);
           }
-          await supabaseAdmin
+          const { error: fvRevErr } = await supabaseAdmin
             .from('field_verification_requests')
             .update({
               status: isApproved ? 'approved' : isNeedsInfo ? 'in_progress' : 'rejected',
@@ -1002,8 +1205,50 @@ router.patch(
               reviewed_at: now,
             })
             .eq('id', inspection.verification_request_id);
+          if (fvRevErr && isMissingFvrTableError(fvRevErr)) {
+            await updateFallbackVerificationRequest(
+              supabaseAdmin,
+              inspection.verification_request_id,
+              {
+                status: isApproved ? 'approved' : isNeedsInfo ? 'in_progress' : 'rejected',
+                government_decision_reason: isApproved ? 'Approved by Government Administration' : reasonText,
+                reviewed_by: req.profile.id,
+                reviewed_at: now,
+              },
+              req.profile,
+              `VERIFICATION_REQUEST_${isApproved ? 'APPROVED' : isNeedsInfo ? 'IN_PROGRESS' : 'REJECTED'}`,
+              reasonText
+            );
+          }
         } catch {
           // Graceful no-op if unmigrated
+        }
+      } else {
+        // Sync fallback requests linked by master_issue_id + engineer_id when inspections lacked verification_request_id column
+        try {
+          const fbForEng = await listFallbackVerificationRequests(supabaseAdmin, {
+            masterIssueId: inspection.master_issue_id,
+            engineerId: inspection.inspector_id,
+            includeClosed: false,
+          });
+          for (const vr of fbForEng) {
+            await updateFallbackVerificationRequest(
+              supabaseAdmin,
+              vr.id,
+              {
+                status: isApproved ? 'approved' : isNeedsInfo ? 'in_progress' : 'rejected',
+                government_decision_reason: isApproved ? 'Approved by Government Administration' : reasonText,
+                reviewed_by: req.profile.id,
+                reviewed_at: now,
+                inspection_id: inspection.id,
+              },
+              req.profile,
+              `VERIFICATION_REQUEST_${isApproved ? 'APPROVED' : isNeedsInfo ? 'IN_PROGRESS' : 'REJECTED'}`,
+              reasonText
+            );
+          }
+        } catch {
+          // Graceful no-op
         }
       }
 
@@ -1040,7 +1285,11 @@ router.patch(
           : reasonText,
         type: 'verification',
         related_issue_id: inspection.master_issue_id,
-        metadata: { action_url: '/engineer' },
+        metadata: {
+          action_url: inspection.verification_request_id
+            ? `/engineer?request=${inspection.verification_request_id}`
+            : '/engineer',
+        },
       });
 
       await logAudit({

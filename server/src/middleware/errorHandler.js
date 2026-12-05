@@ -59,8 +59,9 @@ export function errorHandler(err, req, res, _next) {
   }
 
   if (isSchemaError && statusCode === 503) {
+    const customMsg = err?.statusCode === 503 && err?.message ? err.message : null;
     const msg = isOfficial
-      ? `Database schema update required (${err.code}). Apply pending Supabase migrations.`
+      ? customMsg || `Database schema update required (${err.code}). Apply pending Supabase migrations.`
       : 'Service temporarily unavailable. Please try again later.';
     return sendError(res, msg, 503, isOfficial ? { code: err.code } : null, correlationId);
   }

@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Eye, X } from 'lucide-react';
 import CitizenShell from './CitizenShell';
 import api from '../../services/api';
+import { useRealtimeRefresh } from '../../contexts/RealtimeContext';
 import { PriorityBadge, StatusBadge } from '../../components/StatusBadge';
 
 export default function MyReportsPage() {
@@ -21,12 +22,26 @@ export default function MyReportsPage() {
     }
   };
 
-  useEffect(() => {
+  const loadMyReports = (silent = false) => {
+    if (!silent) setLoading(true);
     api
       .get('/reports/my')
       .then((res) => setReports(res.data.data.reports || []))
-      .finally(() => setLoading(false));
+      .finally(() => {
+        if (!silent) setLoading(false);
+      });
+  };
+
+  useEffect(() => {
+    loadMyReports(false);
   }, []);
+
+  useRealtimeRefresh(
+    ['reports', 'master_issues', 'community_verification_votes', 'notifications'],
+    () => loadMyReports(true),
+    [],
+    { debounceMs: 300 }
+  );
 
   return (
     <CitizenShell title="My Submitted Reports" subtitle="Track status, priority, and linked Master Issues">

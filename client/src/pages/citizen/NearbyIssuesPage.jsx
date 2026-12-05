@@ -5,6 +5,7 @@ import CitizenShell from './CitizenShell';
 import MapPicker from '../../components/MapPicker';
 import api from '../../services/api';
 import { useToast } from '../../contexts/ToastContext';
+import { useRealtimeRefresh } from '../../contexts/RealtimeContext';
 import { PriorityBadge, StatusBadge, DemoBadge } from '../../components/StatusBadge';
 
 export default function NearbyIssuesPage({ WrapperComponent = CitizenShell }) {
@@ -18,8 +19,8 @@ export default function NearbyIssuesPage({ WrapperComponent = CitizenShell }) {
   const [flagReason, setFlagReason] = useState('');
   const [loading, setLoading] = useState(true);
 
-  const loadIssues = () => {
-    setLoading(true);
+  const loadIssues = (silent = false) => {
+    if (!silent) setLoading(true);
     const params = new URLSearchParams();
     if (filters.category_id) params.append('category_id', filters.category_id);
     if (filters.priority_level) params.append('priority_level', filters.priority_level);
@@ -29,8 +30,12 @@ export default function NearbyIssuesPage({ WrapperComponent = CitizenShell }) {
     api
       .get(`/issues?${params.toString()}`)
       .then((res) => setIssues(res.data.data.issues || []))
-      .catch(() => toast.error('Failed to load nearby issues'))
-      .finally(() => setLoading(false));
+      .catch(() => {
+        if (!silent) toast.error('Failed to load nearby issues');
+      })
+      .finally(() => {
+        if (!silent) setLoading(false);
+      });
   };
 
   useEffect(() => {
@@ -38,8 +43,15 @@ export default function NearbyIssuesPage({ WrapperComponent = CitizenShell }) {
   }, []);
 
   useEffect(() => {
-    loadIssues();
+    loadIssues(false);
   }, [filters]);
+
+  useRealtimeRefresh(
+    ['master_issues', 'reports', 'community_verification_votes', 'community_validations'],
+    () => loadIssues(true),
+    [filters],
+    { debounceMs: 300 }
+  );
 
   useEffect(() => {
     if (!deepIssueId) return;

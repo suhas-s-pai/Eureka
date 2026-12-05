@@ -17,8 +17,10 @@ import {
 import CitizenShell from './CitizenShell';
 import api from '../../services/api';
 import { useAuth } from '../../contexts/AuthContext';
+import { useRealtimeRefresh } from '../../contexts/RealtimeContext';
 import { StatusBadge } from '../../components/StatusBadge';
 import { useToast } from '../../contexts/ToastContext';
+import { dedupeById } from '../../utils/realtimeHelpers';
 import {
   captureCurrentGpsPosition,
   getCitizenLocationStatus,
@@ -43,7 +45,8 @@ export default function CitizenDashboard() {
   const [confirmClearNotifs, setConfirmClearNotifs] = useState(false);
   const [loading, setLoading] = useState(true);
 
-  useEffect(() => {
+  const loadDashboard = (silent = false) => {
+    if (!silent) setLoading(true);
     Promise.all([
       api.get('/reports/my').catch(() => ({ data: { data: { reports: [] } } })),
       api.get('/notifications').catch(() => ({ data: { data: { notifications: [] } } })),
@@ -51,11 +54,24 @@ export default function CitizenDashboard() {
     ])
       .then(([rptRes, notifRes, locRes]) => {
         setReports(rptRes.data.data.reports || []);
-        setNotifications(notifRes.data.data.notifications || []);
+        setNotifications(dedupeById(notifRes.data.data.notifications || []));
         setLocStatus(locRes);
       })
-      .finally(() => setLoading(false));
+      .finally(() => {
+        if (!silent) setLoading(false);
+      });
+  };
+
+  useEffect(() => {
+    loadDashboard(false);
   }, []);
+
+  useRealtimeRefresh(
+    ['notifications', 'reports', 'community_verification_requests', 'master_issues', 'followed_locations'],
+    () => loadDashboard(true),
+    [],
+    { debounceMs: 300 }
+  );
 
   const handleUpdateLocation = async () => {
     setUpdatingLoc(true);

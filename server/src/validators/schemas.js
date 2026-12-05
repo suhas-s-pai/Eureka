@@ -230,6 +230,7 @@ export const refreshDeviceTokenSchema = z.object({
 });
 
 export const proceedVerificationAssignSchema = z.object({
+  department_id: z.string().uuid().optional().nullable(),
   team_leader_id: z.string().uuid().optional().nullable(),
   team_id: z.string().uuid().optional().nullable(),
   required_workers: z.coerce.number().int().min(1).max(50).optional().nullable(),
@@ -242,6 +243,7 @@ export const proceedVerificationAssignSchema = z.object({
 });
 
 export const requestAdditionalInfoAssignSchema = z.object({
+  department_id: z.string().uuid().optional().nullable(),
   engineer_id: z.string().uuid().optional().nullable(),
   requested_info_details: z
     .string()

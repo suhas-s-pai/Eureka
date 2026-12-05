@@ -1,5 +1,6 @@
 import { supabaseAdmin } from '../config/supabase.js';
 import { AppError } from '../utils/apiResponse.js';
+import { listFallbackVerificationRequests } from './verificationRequestStore.js';
 import { ACTIVE_WORK_ORDER_STATUSES, ACTIVE_REPAIR_REQUEST_STATUSES } from './workflowGuards.js';
 
 const ACTIVE_FVR_STATUSES = [
@@ -99,6 +100,8 @@ function normalizeToken(val) {
     .trim();
 }
 
+const GENERIC_CITY_TOKENS = new Set(['mangalore', 'mangaluru', 'mangalore city', 'mangaluru city']);
+
 function extractIssueLocationTokens(issue) {
   const raw = [
     issue?.jurisdiction?.name,
@@ -119,6 +122,7 @@ function doesJurisdictionCoverIssue({ candidateJurisdictionId, candidateJurisdic
   }
 
   const issueTokens = extractIssueLocationTokens(issue);
+  const specificIssueTokens = issueTokens.filter((t) => !GENERIC_CITY_TOKENS.has(t));
   const candidateChunks = (coverageTexts || [])
     .flatMap((t) => String(t || '').split(/[,;|•]+/))
     .map(normalizeToken)
@@ -133,8 +137,15 @@ function doesJurisdictionCoverIssue({ candidateJurisdictionId, candidateJurisdic
     return candidateChunks.length > 0;
   }
 
+  // If the issue only specifies city-level text (e.g. "Mangalore") with no ward or jurisdiction_id,
+  // allow engineers/teams assigned to any city ward/zone rather than failing ward-vs-city text check.
+  if (!issue?.jurisdiction_id && specificIssueTokens.length === 0) {
+    return candidateChunks.length > 0;
+  }
+
+  const tokensToMatch = specificIssueTokens.length > 0 ? specificIssueTokens : issueTokens;
   for (const cand of candidateChunks) {
-    for (const issTok of issueTokens) {
+    for (const issTok of tokensToMatch) {
       if (cand === issTok || cand.includes(issTok) || issTok.includes(cand)) {
         return true;
       }
@@ -143,12 +154,15 @@ function doesJurisdictionCoverIssue({ candidateJurisdictionId, candidateJurisdic
   return false;
 }
 
-function hasCategorySkillMatch(skillTextList, issue) {
+function hasCategorySkillMatch(skillTextList, issue, targetDeptName = '') {
   const catName = normalizeToken(issue?.category?.name);
   const catSlug = normalizeToken(issue?.category?.slug);
+  const deptTok = normalizeToken(targetDeptName || issue?.department?.name);
   const combined = skillTextList.map(normalizeToken).filter(Boolean).join(' ');
   if (!combined) return false;
-  const keywords = [...catName.split(' '), ...catSlug.split(' ')].filter((w) => w.length >= 4);
+  const keywords = [...catName.split(' '), ...catSlug.split(' '), ...deptTok.split(' ')].filter(
+    (w) => w.length >= 4 && w !== 'problems' && w !== 'other'
+  );
   return keywords.some((kw) => combined.includes(kw));
 }
 
@@ -534,7 +548,8 @@ export function evaluateFieldEngineerCandidates({
 
     const skillMatch = hasCategorySkillMatch(
       [prof.expertise, ...(prof.skills || []), app?.specialization, app?.technical_skills, app?.qualification],
-      issue
+      issue,
+      deptNameById.get(targetDeptId) || ''
     );
     const completedInspections = completedByEng.get(prof.id) || 0;
 
@@ -635,7 +650,10 @@ function summarizeFailures(ineligibleList) {
  * Loads live Supabase data safely (resilient to partial schemas) and runs recommendation engines
  * for both Workflow A (Team Leader Verification) and Workflow B (Field Engineer Additional Info).
  */
-export async function loadRecommendationsForIssue(issueId, { requiredWorkers = null, dbClient = supabaseAdmin } = {}) {
+export async function loadRecommendationsForIssue(
+  issueId,
+  { requiredWorkers = null, departmentId = null, dbClient = supabaseAdmin } = {}
+) {
   const db = dbClient || supabaseAdmin;
   if (!db) throw new AppError('Database not configured', 503);
 
@@ -674,33 +692,53 @@ export async function loadRecommendationsForIssue(issueId, { requiredWorkers = n
       safeSelect('team_skills'),
       safeSelect('field_engineer_applications'),
       safeSelect('inspections', 'id, inspector_id, government_review_status'),
-      safeSelect('departments', 'id, name, code'),
+      safeSelect('departments', 'id, name, code, is_active'),
     ]);
 
+  let targetDept = issue.department || null;
+  if (departmentId) {
+    const foundDept = (deptRes.data || []).find((d) => d.id === departmentId && d.is_active !== false);
+    if (!foundDept) {
+      throw new AppError('Selected department was not found or is inactive', 404);
+    }
+    targetDept = foundDept;
+  } else if (!targetDept && issue.category?.default_department_id) {
+    targetDept = (deptRes.data || []).find((d) => d.id === issue.category.default_department_id) || null;
+  }
+
+  const effectiveIssue = departmentId
+    ? { ...issue, department_id: targetDept.id, department: targetDept }
+    : issue;
+
+  const resolvedVerifications = fvrRes.schemaMissing
+    ? await listFallbackVerificationRequests(db, { includeClosed: false })
+    : fvrRes.data;
+
   const workflowA = evaluateTeamLeaderCandidates({
-    issue,
+    issue: effectiveIssue,
     teams: teamsRes.data,
     teamMembers: membersRes.data,
     profiles: profilesRes.data,
     workOrders: woRes.data,
     workOrderAssignments: woAssignRes.data,
     repairRequests: rrRes.data,
-    verificationRequests: fvrRes.data,
+    verificationRequests: resolvedVerifications,
     teamSkills: skillsRes.data,
     requiredWorkers,
   });
 
   const workflowB = evaluateFieldEngineerCandidates({
-    issue,
+    issue: effectiveIssue,
     profiles: profilesRes.data,
     fieldEngineerApps: appRes.data,
-    verificationRequests: fvrRes.data,
+    verificationRequests: resolvedVerifications,
     inspections: inspRes.data,
     departments: deptRes.data,
   });
 
   return {
     issue,
+    target_department: targetDept,
     workflow_a_team_leaders: workflowA,
     workflow_b_field_engineers: workflowB,
     schema_warnings: {
