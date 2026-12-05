@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { MapContainer, TileLayer, Marker, Popup, CircleMarker, useMap, useMapEvents } from 'react-leaflet';
+import { MapContainer, TileLayer, Marker, Popup, Circle, CircleMarker, useMap, useMapEvents } from 'react-leaflet';
 import L from 'leaflet';
 import { AlertTriangle } from 'lucide-react';
 
@@ -46,6 +46,7 @@ export default function MapPicker({
   mode = 'picker', // 'picker' | 'issues'
   selectedPosition = null,
   onSelectLocation = null,
+  radiusMeters = null,
   issues = [],
   onSelectIssue = null,
   height = null,
@@ -80,7 +81,23 @@ export default function MapPicker({
           {mode === 'picker' && (
             <>
               <ClickHandler onSelectLocation={onSelectLocation} />
-              {selectedPosition && <Marker position={[selectedPosition.lat, selectedPosition.lng]} />}
+              {selectedPosition && (
+                <>
+                  <Marker position={[selectedPosition.lat, selectedPosition.lng]} />
+                  {Number(radiusMeters) > 0 && (
+                    <Circle
+                      center={[selectedPosition.lat, selectedPosition.lng]}
+                      radius={Math.min(1000, Math.max(50, Number(radiusMeters)))}
+                      pathOptions={{
+                        color: '#10b981',
+                        fillColor: '#10b981',
+                        fillOpacity: 0.16,
+                        weight: 1.5,
+                      }}
+                    />
+                  )}
+                </>
+              )}
             </>
           )}
 

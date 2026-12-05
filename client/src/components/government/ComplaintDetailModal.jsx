@@ -96,10 +96,27 @@ export default function ComplaintDetailModal({ detail, onClose, onUpdated }) {
   // Reference data for assignment pickers
   const [teams, setTeams] = useState([]);
   const [engineers, setEngineers] = useState([]);
+  const [loadError, setLoadError] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
-  // Verification state
+  // Verification & Intelligent Staff Assignment state
   const [verifyNotes, setVerifyNotes] = useState('');
+  const [step1Panel, setStep1Panel] = useState(null); // null | 'proceed_verification' | 'additional_info'
+  const [staffRecs, setStaffRecs] = useState(null);
+  const [recsLoading, setRecsLoading] = useState(false);
+  const [requiredWorkersOverride, setRequiredWorkersOverride] = useState('');
+  const [selectedLeaderKey, setSelectedLeaderKey] = useState(''); // `${teamId}::${leaderId}`
+  const [proceedReason, setProceedReason] = useState('');
+  const [proceedDeadline, setProceedDeadline] = useState('');
+  const [proceedConfirmed, setProceedConfirmed] = useState(false);
+  const [allowReassignStaff, setAllowReassignStaff] = useState(false);
+  const [reassignStaffReason, setReassignStaffReason] = useState('');
+
+  // Workflow B: Request Additional Information -> Field Engineer state
+  const [selectedInfoEngineerId, setSelectedInfoEngineerId] = useState('');
+  const [requestedInfoDetails, setRequestedInfoDetails] = useState('');
+  const [infoDeadline, setInfoDeadline] = useState('');
+  const [infoConfirmed, setInfoConfirmed] = useState(false);
 
   // Selected pothole resolution view: null | 'hire_repair_team' | 'field_engineer'
   const [activePathView, setActivePathView] = useState(null);
@@ -167,15 +184,130 @@ export default function ComplaintDetailModal({ detail, onClose, onUpdated }) {
     setReassignReasonTeam('');
     setAllowReassignEng(false);
     setReassignReasonEng('');
+    setStep1Panel(null);
+    setStaffRecs(null);
+    setRequiredWorkersOverride('');
+    setSelectedLeaderKey('');
+    setProceedReason(
+      issue ? `On-site verification for ${issue.issue_code}: ${issue.title}` : ''
+    );
+    setProceedDeadline('');
+    setProceedConfirmed(false);
+    setSelectedInfoEngineerId('');
+    setRequestedInfoDetails('');
+    setInfoDeadline('');
+    setInfoConfirmed(false);
+    setAllowReassignStaff(false);
+    setReassignStaffReason('');
 
-    Promise.all([
-      api.get('/resources/teams').catch(() => ({ data: { data: { teams: [] } } })),
-      api.get('/admin/engineers').catch(() => ({ data: { data: { engineers: [] } } })),
-    ]).then(([tRes, eRes]) => {
-      setTeams(tRes.data.data.teams || []);
-      setEngineers(eRes.data.data.engineers || []);
-    });
+    setRecsLoading(true);
+    setLoadError('');
+    Promise.allSettled([
+      api.get('/resources/teams'),
+      api.get('/admin/engineers'),
+      api.get(`/issues/${issue.id}/staff-recommendations`),
+    ])
+      .then(([tRes, eRes, rRes]) => {
+        const errs = [];
+        if (tRes.status === 'fulfilled') {
+          setTeams(tRes.value.data?.data?.teams || []);
+        } else {
+          setTeams([]);
+          errs.push(`Teams: ${tRes.reason?.message || 'Failed to load teams'}`);
+        }
+        if (eRes.status === 'fulfilled') {
+          setEngineers(eRes.value.data?.data?.engineers || []);
+        } else {
+          setEngineers([]);
+          errs.push(`Engineers: ${eRes.reason?.message || 'Failed to load engineers'}`);
+        }
+        if (rRes.status === 'fulfilled') {
+          setStaffRecs(rRes.value.data?.data || null);
+        } else {
+          setStaffRecs(null);
+          errs.push(`Recommendations: ${rRes.reason?.message || 'Failed to load staff recommendations'}`);
+        }
+        if (errs.length > 0) setLoadError(errs.join(' • '));
+      })
+      .finally(() => setRecsLoading(false));
   }, [detail?.issue?.id]);
+
+  const reloadStaffRecommendations = async (reqWorkers = null) => {
+    if (!issue?.id) return;
+    setRecsLoading(true);
+    try {
+      const q = reqWorkers ? `?required_workers=${encodeURIComponent(reqWorkers)}` : '';
+      const { data } = await api.get(`/issues/${issue.id}/staff-recommendations${q}`);
+      setStaffRecs(data.data);
+    } catch {
+      // Keep prior state
+    } finally {
+      setRecsLoading(false);
+    }
+  };
+
+  const handleProceedVerificationAssign = async (e, savePending = false) => {
+    if (e) e.preventDefault();
+    if (!savePending) {
+      if (!selectedLeaderKey) return toast.error('Select an eligible Team Leader first.');
+      if (!proceedConfirmed) return toast.error('Confirm the team leader and worker count assignment before submitting.');
+    }
+    if (proceedReason.trim().length < 5) {
+      return toast.error('Please enter verification instructions (min 5 characters).');
+    }
+    const [teamId, leaderId] = selectedLeaderKey ? selectedLeaderKey.split('::') : [null, null];
+    setSubmitting(true);
+    try {
+      const { data } = await api.post(`/issues/${issue.id}/proceed-verification`, {
+        team_id: teamId || undefined,
+        team_leader_id: leaderId || undefined,
+        required_workers: requiredWorkersOverride ? Number(requiredWorkersOverride) : undefined,
+        reason: proceedReason.trim(),
+        deadline: proceedDeadline || undefined,
+        allow_reassignment: allowReassignStaff,
+        reassignment_reason: allowReassignStaff ? reassignStaffReason.trim() : undefined,
+        save_pending: savePending,
+      });
+      toast.success(data.message || 'Verification assignment updated');
+      setStep1Panel(null);
+      setProceedConfirmed(false);
+      await onUpdated(issue.id);
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleRequestAdditionalInfoAssign = async (e, savePending = false) => {
+    if (e) e.preventDefault();
+    if (requestedInfoDetails.trim().length < 5) {
+      return toast.error('Please enter the specific additional information required (min 5 characters).');
+    }
+    if (!savePending) {
+      if (!selectedInfoEngineerId) return toast.error('Select an eligible Field Engineer first.');
+      if (!infoConfirmed) return toast.error('Confirm the Field Engineer assignment before submitting.');
+    }
+    setSubmitting(true);
+    try {
+      const { data } = await api.post(`/issues/${issue.id}/request-additional-info`, {
+        engineer_id: selectedInfoEngineerId || undefined,
+        requested_info_details: requestedInfoDetails.trim(),
+        deadline: infoDeadline || undefined,
+        allow_reassignment: allowReassignStaff,
+        reassignment_reason: allowReassignStaff ? reassignStaffReason.trim() : undefined,
+        save_pending: savePending,
+      });
+      toast.success(data.message || 'Field Engineer assigned for additional information');
+      setStep1Panel(null);
+      setInfoConfirmed(false);
+      await onUpdated(issue.id);
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setSubmitting(false);
+    }
+  };
 
   if (!detail || !issue) return null;
 
@@ -464,6 +596,11 @@ export default function ComplaintDetailModal({ detail, onClose, onUpdated }) {
       </div>
 
       <div className="space-y-6 p-6 text-sm">
+        {loadError && (
+          <div className="rounded-lg border border-amber-500/60 bg-amber-950/35 px-4 py-2.5 text-xs text-amber-200">
+            <strong>Notice:</strong> {loadError}
+          </div>
+        )}
         {/* 1. Core Complaint Summary, Description, Jurisdiction & AI Severity */}
         <div className="grid gap-4 lg:grid-cols-12">
           <div className="space-y-4 lg:col-span-7">
@@ -693,8 +830,21 @@ export default function ComplaintDetailModal({ detail, onClose, onUpdated }) {
                 </button>
                 <button
                   type="button"
+                  disabled={submitting || awaitingMinConfirmations}
+                  onClick={() =>
+                    setStep1Panel((p) => (p === 'proceed_verification' ? null : 'proceed_verification'))
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/70 bg-emerald-950/60 px-3.5 py-2 text-xs font-semibold text-emerald-200 hover:bg-emerald-900/70 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <Users className="h-4 w-4" />
+                  Proceed for Verification (Assign Team Leader)
+                </button>
+                <button
+                  type="button"
                   disabled={submitting}
-                  onClick={() => handleVerifyComplaint('needs_info')}
+                  onClick={() =>
+                    setStep1Panel((p) => (p === 'additional_info' ? null : 'additional_info'))
+                  }
                   className="btn-secondary text-xs text-amber-200"
                 >
                   <HelpCircle className="h-4 w-4" />
@@ -710,6 +860,404 @@ export default function ComplaintDetailModal({ detail, onClose, onUpdated }) {
                   Reject Complaint
                 </button>
               </div>
+
+              {/* WORKFLOW A: PROCEED FOR VERIFICATION -> TEAM LEADER + WORKER COUNT ENGINE */}
+              {step1Panel === 'proceed_verification' && (
+                <form
+                  onSubmit={(e) => handleProceedVerificationAssign(e, false)}
+                  className="mt-4 space-y-4 rounded-xl border border-emerald-500/60 bg-[#04110b] p-4 text-xs"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-sm font-bold text-emerald-300">
+                        Workflow A: Proceed for Verification — Intelligent Team Leader Assignment
+                      </h3>
+                      <p className="text-[11px] text-emerald-200/75">
+                        {staffRecs?.workflow_a_team_leaders?.required_workers_basis ||
+                          'Evaluates department, jurisdiction, leader availability, capacity & active worker count.'}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <label className="text-[11px] text-emerald-200">Required Workers:</label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={50}
+                        className="input-field w-20 py-1 text-center font-mono text-xs"
+                        placeholder={String(staffRecs?.workflow_a_team_leaders?.required_workers || 2)}
+                        value={requiredWorkersOverride}
+                        onChange={(e) => {
+                          setRequiredWorkersOverride(e.target.value);
+                          reloadStaffRecommendations(e.target.value || null);
+                        }}
+                      />
+                    </div>
+                  </div>
+
+                  {recsLoading ? (
+                    <p className="py-4 text-center text-emerald-200/75">Evaluating eligible Team Leaders &amp; worker capacity...</p>
+                  ) : (
+                    <>
+                      {(() => {
+                        const wfA = staffRecs?.workflow_a_team_leaders || {};
+                        const eligible = wfA.eligible || [];
+                        const ineligible = wfA.ineligible || [];
+                        return (
+                          <div className="space-y-3">
+                            {eligible.length === 0 ? (
+                              <div className="space-y-2 rounded-lg border border-amber-500/60 bg-amber-950/30 p-3.5 text-amber-100">
+                                <p className="font-bold text-amber-300">
+                                  No Eligible Team Leader Satisfies All Requirements (Required Workers: {wfA.required_workers ?? 2})
+                                </p>
+                                <p className="text-[11px]">
+                                  Invalid assignments are blocked automatically. Review why candidates were excluded below or save as pending assignment.
+                                </p>
+                              </div>
+                            ) : (
+                              <div className="space-y-2">
+                                <p className="font-semibold text-emerald-200">
+                                  Eligible Team Leaders ({eligible.length}) — Ranked by Workload, Capacity &amp; Skills
+                                </p>
+                                <div className="grid gap-3 md:grid-cols-2">
+                                  {eligible.map((c) => {
+                                    const key = `${c.team_id}::${c.leader_id}`;
+                                    const selected = selectedLeaderKey === key;
+                                    return (
+                                      <label
+                                        key={key}
+                                        className={`cursor-pointer rounded-xl border p-3.5 transition ${
+                                          selected
+                                            ? 'border-emerald-400 bg-emerald-950/60 ring-1 ring-emerald-400'
+                                            : c.is_recommended
+                                            ? 'border-emerald-500/70 bg-[#071c12]'
+                                            : 'border-emerald-800/60 bg-[#071c12]'
+                                        }`}
+                                      >
+                                        <div className="flex items-start justify-between gap-2">
+                                          <div className="flex items-center gap-2">
+                                            <input
+                                              type="radio"
+                                              name="wfA-leader"
+                                              checked={selected}
+                                              onChange={() => setSelectedLeaderKey(key)}
+                                              className="accent-emerald-400"
+                                            />
+                                            <div>
+                                              <span className="font-bold text-white">{c.leader_name}</span>
+                                              <span className="ml-1.5 text-[10px] capitalize text-emerald-300">
+                                                ({c.leader_role.replace(/_/g, ' ')})
+                                              </span>
+                                            </div>
+                                          </div>
+                                          {c.is_recommended ? (
+                                            <span className="rounded-full bg-emerald-400/20 px-2 py-0.5 text-[10px] font-bold text-emerald-300">
+                                              Recommended
+                                            </span>
+                                          ) : (
+                                            <span className="rounded-full bg-slate-700/70 px-2 py-0.5 text-[10px] text-slate-200">
+                                              Eligible
+                                            </span>
+                                          )}
+                                        </div>
+                                        <div className="mt-2 space-y-1 text-[11px] text-emerald-100/85">
+                                          <p><strong>Team:</strong> {c.team_name} • <strong>Dept:</strong> {c.department_name}</p>
+                                          <p><strong>Jurisdiction:</strong> {c.jurisdiction} • <strong>Availability:</strong> {c.availability_status}</p>
+                                          <div className="flex flex-wrap gap-3 text-emerald-300">
+                                            <span><strong>Workers:</strong> {c.available_workers} avail / {c.required_workers} req</span>
+                                            <span><strong>Workload:</strong> {c.active_assignments}/{c.max_capacity} ({c.capacity_status})</span>
+                                          </div>
+                                          {c.recommendation_reasons?.length > 0 && (
+                                            <p className="text-[10px] text-emerald-300/90">
+                                              <strong>Why recommended:</strong> {c.recommendation_reasons.join(' • ')}
+                                            </p>
+                                          )}
+                                        </div>
+                                      </label>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            )}
+
+                            {ineligible.length > 0 && (
+                              <details className="rounded-lg border border-emerald-900/70 bg-[#071c12] p-3">
+                                <summary className="cursor-pointer font-semibold text-amber-300">
+                                  Ineligible / Blocked Team Leaders ({ineligible.length}) — Why Excluded
+                                </summary>
+                                <div className="mt-2 space-y-1.5 text-[11px]">
+                                  {ineligible.map((c) => (
+                                    <div key={`${c.team_id}-inel`} className="rounded border border-red-900/50 bg-red-950/20 p-2">
+                                      <p className="font-semibold text-white">
+                                        {c.leader_name} ({c.team_name}) — Workers: {c.available_workers}/{c.required_workers} • Workload: {c.active_assignments}/{c.max_capacity}
+                                      </p>
+                                      <p className="text-red-300">{c.failure_reasons.join(' | ')}</p>
+                                    </div>
+                                  ))}
+                                </div>
+                              </details>
+                            )}
+                          </div>
+                        );
+                      })()}
+
+                      {hasAnyActiveAssignment && (
+                        <div className="rounded-lg border border-amber-600/60 bg-amber-950/30 p-3">
+                          <label className="flex items-center gap-2 font-semibold text-amber-200">
+                            <input
+                              type="checkbox"
+                              checked={allowReassignStaff}
+                              onChange={(e) => setAllowReassignStaff(e.target.checked)}
+                              className="accent-amber-400"
+                            />
+                            Authorize reassignment (cancels current active task)
+                          </label>
+                          {allowReassignStaff && (
+                            <input
+                              type="text"
+                              required
+                              minLength={5}
+                              className="input-field mt-2 text-xs"
+                              placeholder="Mandatory audit reason for reassignment..."
+                              value={reassignStaffReason}
+                              onChange={(e) => setReassignStaffReason(e.target.value)}
+                            />
+                          )}
+                        </div>
+                      )}
+
+                      <div className="grid gap-3 sm:grid-cols-2">
+                        <div>
+                          <label className="mb-1 block font-medium text-emerald-100">
+                            Verification Scope &amp; Instructions *
+                          </label>
+                          <textarea
+                            rows={2}
+                            required
+                            className="input-field text-xs"
+                            value={proceedReason}
+                            onChange={(e) => setProceedReason(e.target.value)}
+                          />
+                        </div>
+                        <div>
+                          <label className="mb-1 block font-medium text-emerald-100">Target Date</label>
+                          <input
+                            type="date"
+                            className="input-field text-xs"
+                            value={proceedDeadline}
+                            onChange={(e) => setProceedDeadline(e.target.value)}
+                          />
+                        </div>
+                      </div>
+
+                      {staffRecs?.workflow_a_team_leaders?.eligible?.length > 0 && (
+                        <label className="flex items-center gap-2 font-medium text-emerald-200">
+                          <input
+                            type="checkbox"
+                            checked={proceedConfirmed}
+                            onChange={(e) => setProceedConfirmed(e.target.checked)}
+                            className="accent-emerald-400"
+                          />
+                          Confirm Team Leader assignment and reserve required verification workers
+                        </label>
+                      )}
+
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="submit"
+                          disabled={
+                            submitting ||
+                            !selectedLeaderKey ||
+                            !proceedConfirmed ||
+                            (staffRecs?.workflow_a_team_leaders?.eligible?.length || 0) === 0
+                          }
+                          className="btn-primary text-xs disabled:opacity-50"
+                        >
+                          <Send className="h-3.5 w-3.5" />
+                          Confirm &amp; Assign Team Leader
+                        </button>
+                        <button
+                          type="button"
+                          disabled={submitting}
+                          onClick={() => handleProceedVerificationAssign(null, true)}
+                          className="btn-secondary text-xs text-amber-200"
+                        >
+                          Save as Pending Assignment
+                        </button>
+                      </div>
+                    </>
+                  )}
+                </form>
+              )}
+
+              {/* WORKFLOW B: REQUEST ADDITIONAL INFORMATION -> FIELD ENGINEER ENGINE */}
+              {step1Panel === 'additional_info' && (
+                <form
+                  onSubmit={(e) => handleRequestAdditionalInfoAssign(e, false)}
+                  className="mt-4 space-y-4 rounded-xl border border-sky-500/60 bg-[#04110b] p-4 text-xs"
+                >
+                  <div>
+                    <h3 className="text-sm font-bold text-sky-300">
+                      Workflow B: Request Additional Information — Eligible Field Engineer Assignment
+                    </h3>
+                    <p className="text-[11px] text-emerald-200/75">
+                      Recommends active, approved Field Engineers matching the responsible department, jurisdiction, availability &amp; workload capacity.
+                    </p>
+                  </div>
+
+                  {(() => {
+                    const wfB = staffRecs?.workflow_b_field_engineers || {};
+                    const eligible = wfB.eligible || [];
+                    const ineligible = wfB.ineligible || [];
+                    return (
+                      <div className="space-y-3">
+                        {eligible.length === 0 ? (
+                          <div className="rounded-lg border border-amber-500/60 bg-amber-950/30 p-3 text-amber-100">
+                            <p className="font-bold text-amber-300">No Eligible Field Engineer Available</p>
+                            <p className="text-[11px]">
+                              Review eligibility failure reasons below, or save as pending engineer assignment.
+                            </p>
+                          </div>
+                        ) : (
+                          <div className="grid gap-3 md:grid-cols-2">
+                            {eligible.map((eng) => {
+                              const selected = selectedInfoEngineerId === eng.engineer_id;
+                              return (
+                                <label
+                                  key={eng.engineer_id}
+                                  className={`cursor-pointer rounded-xl border p-3.5 transition ${
+                                    selected
+                                      ? 'border-sky-400 bg-sky-950/40 ring-1 ring-sky-400'
+                                      : 'border-emerald-800/60 bg-[#071c12]'
+                                  }`}
+                                >
+                                  <div className="flex items-start justify-between gap-2">
+                                    <div className="flex items-center gap-2">
+                                      <input
+                                        type="radio"
+                                        name="wfB-engineer"
+                                        checked={selected}
+                                        onChange={() => setSelectedInfoEngineerId(eng.engineer_id)}
+                                        className="accent-sky-400"
+                                      />
+                                      <span className="font-bold text-white">{eng.full_name}</span>
+                                    </div>
+                                    {eng.is_recommended ? (
+                                      <span className="rounded-full bg-sky-400/20 px-2 py-0.5 text-[10px] font-bold text-sky-300">
+                                        Recommended
+                                      </span>
+                                    ) : (
+                                      <span className="rounded-full bg-emerald-500/20 px-2 py-0.5 text-[10px] text-emerald-300">
+                                        Eligible
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="mt-2 space-y-1 text-[11px] text-emerald-100/85">
+                                    <p><strong>Dept:</strong> {eng.department_name} • <strong>Jurisdiction:</strong> {eng.jurisdiction}</p>
+                                    <p><strong>Availability:</strong> {eng.availability_status} • <strong>Workload:</strong> {eng.active_assignments}/{eng.max_capacity} ({eng.capacity_status})</p>
+                                    {eng.recommendation_reasons?.length > 0 && (
+                                      <p className="text-[10px] text-sky-300/90">
+                                        <strong>Reason:</strong> {eng.recommendation_reasons.join(' • ')}
+                                      </p>
+                                    )}
+                                  </div>
+                                </label>
+                              );
+                            })}
+                          </div>
+                        )}
+
+                        {ineligible.length > 0 && (
+                          <details className="rounded-lg border border-emerald-900/70 bg-[#071c12] p-3">
+                            <summary className="cursor-pointer font-semibold text-amber-300">
+                              Ineligible Field Engineers ({ineligible.length}) — Exclusion Reasons
+                            </summary>
+                            <div className="mt-2 space-y-1.5 text-[11px]">
+                              {ineligible.map((eng) => (
+                                <div key={`${eng.engineer_id}-inel`} className="rounded border border-red-900/50 bg-red-950/20 p-2">
+                                  <p className="font-semibold text-white">
+                                    {eng.full_name} ({eng.role}) — Dept: {eng.department_name} • Workload: {eng.active_assignments}/{eng.max_capacity}
+                                  </p>
+                                  <p className="text-red-300">{eng.failure_reasons.join(' | ')}</p>
+                                </div>
+                              ))}
+                            </div>
+                          </details>
+                        )}
+                      </div>
+                    );
+                  })()}
+
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <div>
+                      <label className="mb-1 block font-medium text-emerald-100">
+                        Specific Additional Information Required *
+                      </label>
+                      <textarea
+                        rows={2}
+                        required
+                        minLength={5}
+                        className="input-field text-xs"
+                        placeholder="Specify measurements, structural integrity checks, utility line photos, or site boundaries needed..."
+                        value={requestedInfoDetails}
+                        onChange={(e) => setRequestedInfoDetails(e.target.value)}
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block font-medium text-emerald-100">Investigation Deadline</label>
+                      <input
+                        type="date"
+                        className="input-field text-xs"
+                        value={infoDeadline}
+                        onChange={(e) => setInfoDeadline(e.target.value)}
+                      />
+                    </div>
+                  </div>
+
+                  {(staffRecs?.workflow_b_field_engineers?.eligible?.length || 0) > 0 && (
+                    <label className="flex items-center gap-2 font-medium text-sky-200">
+                      <input
+                        type="checkbox"
+                        checked={infoConfirmed}
+                        onChange={(e) => setInfoConfirmed(e.target.checked)}
+                        className="accent-sky-400"
+                      />
+                      Confirm Field Engineer assignment for additional information gathering
+                    </label>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="submit"
+                      disabled={
+                        submitting ||
+                        !selectedInfoEngineerId ||
+                        !infoConfirmed ||
+                        (staffRecs?.workflow_b_field_engineers?.eligible?.length || 0) === 0
+                      }
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-sky-500 px-3.5 py-2 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-50"
+                    >
+                      <HardHat className="h-3.5 w-3.5" />
+                      Confirm &amp; Assign Field Engineer
+                    </button>
+                    <button
+                      type="button"
+                      disabled={submitting}
+                      onClick={() => handleRequestAdditionalInfoAssign(null, true)}
+                      className="btn-secondary text-xs text-amber-200"
+                    >
+                      Save as Pending Assignment
+                    </button>
+                    <button
+                      type="button"
+                      disabled={submitting}
+                      onClick={() => handleVerifyComplaint('needs_info')}
+                      className="ml-auto text-[11px] text-amber-300 underline"
+                    >
+                      Or notify citizen directly using notes above
+                    </button>
+                  </div>
+                </form>
+              )}
             </div>
           </div>
         )}
@@ -1630,6 +2178,66 @@ export default function ComplaintDetailModal({ detail, onClose, onUpdated }) {
                   </button>
                 </form>
               )}
+          </div>
+        )}
+
+        {/* STAFF VERIFICATION & ADDITIONAL-INFO TRACKING ON ORIGINAL REPORT */}
+        {verificationRequests.length > 0 && (
+          <div className="space-y-3 rounded-xl border border-emerald-700/60 bg-[#071c12] p-4 text-xs">
+            <h2 className="flex items-center gap-1.5 font-bold uppercase tracking-wider text-emerald-400">
+              <FileCheck2 className="h-4 w-4" />
+              Assigned Verification &amp; Additional-Info Tracking ({verificationRequests.length})
+            </h2>
+            <div className="space-y-2.5">
+              {verificationRequests.map((vr) => (
+                <div key={vr.id} className="rounded-lg border border-emerald-900/70 bg-[#04110b] p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <span className="font-mono font-bold text-emerald-400">{vr.request_code || vr.id.slice(0, 8)}</span>
+                      <span className="ml-2 rounded bg-emerald-900/80 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-emerald-200">
+                        {vr.assignment_kind === 'additional_info' ? 'Additional Info (Field Engineer)' : 'Team Verification'}
+                      </span>
+                      <span className="ml-2 font-semibold text-white">
+                        {vr.team_leader?.full_name || vr.engineer?.full_name || 'Assigned Staff'}
+                        {vr.team?.name ? ` • ${vr.team.name}` : ''}
+                      </span>
+                    </div>
+                    <StatusBadge status={vr.status} />
+                  </div>
+                  {vr.requested_info_details && (
+                    <p className="mt-1.5 text-amber-200">
+                      <strong>Requested Info:</strong> {vr.requested_info_details}
+                    </p>
+                  )}
+                  {vr.required_workers > 1 && (
+                    <p className="mt-1 text-emerald-200/80">
+                      <strong>Crew:</strong> {(vr.assigned_worker_ids || []).length} assigned / {vr.required_workers} required • Progress: {vr.progress_percent ?? 0}%
+                    </p>
+                  )}
+                  {vr.findings_summary && (
+                    <div className="mt-2 rounded border border-emerald-800/60 bg-emerald-950/30 p-2.5">
+                      <p className="font-semibold text-emerald-300">Submitted Verification Findings</p>
+                      <p className="mt-0.5 text-emerald-50">{vr.findings_summary}</p>
+                      {vr.findings_media_urls?.length > 0 && (
+                        <div className="mt-2 grid grid-cols-3 gap-2">
+                          {vr.findings_media_urls.map((url, idx) => (
+                            <img key={idx} src={url} alt={`Finding ${idx + 1}`} className="h-20 w-full rounded object-cover" />
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                  {vr.inspection && (
+                    <div className="mt-2 rounded border border-sky-800/60 bg-sky-950/25 p-2.5">
+                      <p className="font-semibold text-sky-300">
+                        Field Engineer Report ({vr.inspection.government_review_status?.replace(/_/g, ' ')})
+                      </p>
+                      <p className="mt-0.5 text-emerald-50">{vr.inspection.physical_observations}</p>
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
           </div>
         )}
 

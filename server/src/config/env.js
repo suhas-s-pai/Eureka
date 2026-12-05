@@ -21,5 +21,11 @@ export const env = {
   SUPABASE_SERVICE_ROLE_KEY: process.env.SUPABASE_SERVICE_ROLE_KEY || '',
   AI_PROVIDER: process.env.AI_PROVIDER || 'demo',
   AI_PROVIDER_API_KEY: process.env.AI_PROVIDER_API_KEY || '',
+  FIREBASE_PROJECT_ID: process.env.FIREBASE_PROJECT_ID || 'eureka-346ff',
+  FIREBASE_CLIENT_EMAIL: process.env.FIREBASE_CLIENT_EMAIL || '',
+  FIREBASE_PRIVATE_KEY: (process.env.FIREBASE_PRIVATE_KEY || '').replace(/\\n/g, '\n'),
+  FIREBASE_SERVICE_ACCOUNT_JSON: process.env.FIREBASE_SERVICE_ACCOUNT_JSON || '',
+  GOOGLE_APPLICATION_CREDENTIALS: process.env.GOOGLE_APPLICATION_CREDENTIALS || '',
+  ANDROID_APP_PACKAGE_ID: process.env.ANDROID_APP_PACKAGE_ID || 'kudla.eureka.com',
   isSupabaseConfigured: missingVars.length === 0,
 };

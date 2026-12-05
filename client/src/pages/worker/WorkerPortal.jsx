@@ -68,11 +68,18 @@ export default function WorkerPortal({ defaultSection = 'dashboard' }) {
     quotation_notes: '',
   });
 
-  // Field Engineer Verification Submit Modal
+  // Field Engineer / Team Leader Verification Task State
   const [verifyModal, setVerifyModal] = useState(null);
   const [verifyObs, setVerifyObs] = useState('');
   const [verifyResult, setVerifyResult] = useState('verified');
   const [verifyPhotos, setVerifyPhotos] = useState([]);
+  const [teamProgressStatus, setTeamProgressStatus] = useState('in_progress');
+  const [teamProgressPercent, setTeamProgressPercent] = useState(50);
+  const [teamFindingsSummary, setTeamFindingsSummary] = useState('');
+  const [teamWorkersInput, setTeamWorkersInput] = useState([]);
+  const [teamProgressModal, setTeamProgressModal] = useState(null);
+  const [teamWorkersModal, setTeamWorkersModal] = useState(null);
+  const [availableTeamMembers, setAvailableTeamMembers] = useState([]);
 
   const isEngineer = ['field_inspector', 'engineer'].includes(profile?.role);
 
@@ -263,10 +270,69 @@ export default function WorkerPortal({ defaultSection = 'dashboard' }) {
     }
   };
 
+  const openTeamWorkersModal = async (req) => {
+    setTeamWorkersModal(req);
+    setTeamWorkersInput(req.assigned_worker_ids || []);
+    try {
+      const { data } = await api.get('/resources/teams');
+      const team = (data.data.teams || []).find((t) => t.id === req.team_id);
+      setAvailableTeamMembers((team?.members || []).map((m) => m.user).filter(Boolean));
+    } catch {
+      setAvailableTeamMembers([]);
+    }
+  };
+
+  const handleSaveTeamWorkers = async (e) => {
+    e.preventDefault();
+    if (!teamWorkersModal) return;
+    setSubmitting(true);
+    try {
+      await api.patch(`/inspections/requests/${teamWorkersModal.id}/workers`, {
+        assigned_worker_ids: teamWorkersInput,
+      });
+      toast.success('Verification crew updated.');
+      setTeamWorkersModal(null);
+      loadData();
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleSubmitTeamProgress = async (e) => {
+    e.preventDefault();
+    if (!teamProgressModal) return;
+    setSubmitting(true);
+    try {
+      const fd = new FormData();
+      fd.append('status', teamProgressStatus);
+      fd.append('progress_percent', String(teamProgressStatus === 'findings_submitted' ? 100 : teamProgressPercent));
+      fd.append('findings_summary', teamFindingsSummary.trim());
+      for (const f of verifyPhotos) fd.append('images', f);
+      await api.patch(`/inspections/requests/${teamProgressModal.id}/team-progress`, fd, {
+        headers: { 'Content-Type': 'multipart/form-data' },
+      });
+      toast.success(
+        teamProgressStatus === 'findings_submitted'
+          ? 'Verification findings submitted to Government!'
+          : 'Verification progress updated.'
+      );
+      setTeamProgressModal(null);
+      setTeamFindingsSummary('');
+      setVerifyPhotos([]);
+      loadData();
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
   const navItems = [
     { to: '/worker', label: 'Dashboard', icon: LayoutDashboard },
     { to: '/worker#works', label: 'My Assigned Works', icon: Briefcase },
-    ...(isEngineer ? [{ to: '/worker#verify', label: 'Verification Tasks', icon: ClipboardCheck }] : []),
+    ...(isEngineer || verificationReqs.length > 0 ? [{ to: '/worker#verify', label: 'Verification Tasks', icon: ClipboardCheck }] : []),
     { to: '/worker#upload', label: 'Upload Work', icon: Upload },
     { to: '/worker#team', label: 'Team', icon: Users },
     { to: '/worker#help', label: 'Help & Support', icon: HelpCircle },
@@ -309,7 +375,7 @@ export default function WorkerPortal({ defaultSection = 'dashboard' }) {
           >
             Team Details
           </button>
-          {isEngineer && (
+          {(isEngineer || verificationReqs.length > 0) && (
             <button
               type="button"
               onClick={() => setSection('verifications')}
@@ -471,39 +537,71 @@ export default function WorkerPortal({ defaultSection = 'dashboard' }) {
                     className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-emerald-800/60 bg-[#071c12] p-4"
                   >
                     <div>
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         <span className="font-mono text-xs font-bold text-emerald-400">
                           {req.master_issue?.issue_code}
                         </span>
                         <span className="rounded bg-emerald-900 px-2 py-0.5 text-[10px] font-semibold uppercase text-emerald-300">
                           {req.status}
                         </span>
+                        {req.team_leader_id !== profile?.id &&
+                          Array.isArray(req.assigned_worker_ids) &&
+                          req.assigned_worker_ids.includes(profile?.id) && (
+                            <span className="rounded border border-sky-500/40 bg-sky-500/15 px-2 py-0.5 text-[10px] font-semibold text-sky-300">
+                              Assigned Verification Worker
+                            </span>
+                          )}
                       </div>
                       <p className="mt-1 text-sm font-semibold text-white">{req.master_issue?.title}</p>
                       <p className="text-xs text-emerald-200/75">
                         Reason: {req.reason} • Location: {req.master_issue?.address || req.master_issue?.locality}
+                        {req.team_leader?.full_name ? ` • Leader: ${req.team_leader.full_name}` : ''}
                       </p>
                     </div>
-                    <div className="flex gap-2">
-                      <button
-                        type="button"
-                        onClick={() => setLocationModal(req.master_issue)}
-                        className="btn-secondary py-1.5 text-xs"
-                      >
-                        <MapPin className="h-3.5 w-3.5" />
-                        Location &amp; Map
-                      </button>
-                      {req.status === 'pending' && (
+                      <div className="flex flex-wrap gap-2">
                         <button
                           type="button"
-                          onClick={() => setVerifyModal(req)}
-                          className="btn-primary py-1.5 text-xs"
+                          onClick={() => setLocationModal(req.master_issue)}
+                          className="btn-secondary py-1.5 text-xs"
                         >
-                          <ClipboardCheck className="h-3.5 w-3.5" />
-                          Submit Inspection
+                          <MapPin className="h-3.5 w-3.5" />
+                          Location &amp; Map
                         </button>
-                      )}
-                    </div>
+                        {req.team_leader_id === profile?.id && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => openTeamWorkersModal(req)}
+                              className="btn-secondary py-1.5 text-xs"
+                            >
+                              <Users className="h-3.5 w-3.5" />
+                              Workers ({(req.assigned_worker_ids || []).length}/{req.required_workers || 1})
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setTeamProgressModal(req);
+                                setTeamProgressStatus('findings_submitted');
+                                setTeamFindingsSummary(req.findings_summary || '');
+                              }}
+                              className="btn-primary py-1.5 text-xs"
+                            >
+                              <ClipboardCheck className="h-3.5 w-3.5" />
+                              Update / Submit Findings
+                            </button>
+                          </>
+                        )}
+                        {req.engineer_id === profile?.id && req.status === 'pending' && (
+                          <button
+                            type="button"
+                            onClick={() => setVerifyModal(req)}
+                            className="btn-primary py-1.5 text-xs"
+                          >
+                            <ClipboardCheck className="h-3.5 w-3.5" />
+                            Submit Inspection
+                          </button>
+                        )}
+                      </div>
                   </div>
                 ))}
               </div>
@@ -1124,6 +1222,118 @@ export default function WorkerPortal({ defaultSection = 'dashboard' }) {
               </button>
               <button type="submit" disabled={submitting} className="btn-primary">
                 {submitting ? 'Submitting...' : 'Submit Verification'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Team Leader Manage Workers Modal */}
+      {teamWorkersModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
+          <form onSubmit={handleSaveTeamWorkers} className="card w-full max-w-md space-y-4 p-6">
+            <div className="flex items-start justify-between">
+              <div>
+                <h3 className="text-base font-bold text-white">Manage Verification Workers</h3>
+                <p className="text-xs text-emerald-200/75">
+                  Required: {teamWorkersModal.required_workers || 1} worker(s)
+                </p>
+              </div>
+              <button type="button" onClick={() => setTeamWorkersModal(null)}>
+                <X className="h-5 w-5 text-emerald-300" />
+              </button>
+            </div>
+            <div className="max-h-60 space-y-2 overflow-y-auto">
+              {availableTeamMembers.map((u) => (
+                <label key={u.id} className="flex items-center gap-2 rounded border border-emerald-800/60 bg-[#071c12] p-2 text-xs">
+                  <input
+                    type="checkbox"
+                    checked={teamWorkersInput.includes(u.id)}
+                    onChange={(e) =>
+                      setTeamWorkersInput((prev) =>
+                        e.target.checked ? [...prev, u.id] : prev.filter((id) => id !== u.id)
+                      )
+                    }
+                    className="accent-emerald-400"
+                  />
+                  <span className="font-medium text-white">{u.full_name}</span>
+                  <span className="ml-auto text-[10px] text-emerald-300">{u.account_status}</span>
+                </label>
+              ))}
+            </div>
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setTeamWorkersModal(null)} className="btn-secondary">Cancel</button>
+              <button type="submit" disabled={submitting} className="btn-primary">Save Crew</button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Team Leader Verification Progress / Findings Modal */}
+      {teamProgressModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
+          <form onSubmit={handleSubmitTeamProgress} className="card max-h-[90vh] w-full max-w-lg space-y-4 overflow-y-auto p-6">
+            <div className="flex items-start justify-between">
+              <div>
+                <span className="font-mono text-xs font-bold text-emerald-400">
+                  {teamProgressModal.master_issue?.issue_code}
+                </span>
+                <h3 className="text-base font-bold text-white">Team Verification Progress &amp; Findings</h3>
+              </div>
+              <button type="button" onClick={() => setTeamProgressModal(null)}>
+                <X className="h-5 w-5 text-emerald-300" />
+              </button>
+            </div>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div>
+                <label className="mb-1 block text-xs font-medium text-emerald-100">Workflow Status *</label>
+                <select
+                  className="input-field text-xs"
+                  value={teamProgressStatus}
+                  onChange={(e) => setTeamProgressStatus(e.target.value)}
+                >
+                  <option value="accepted">Accepted Task</option>
+                  <option value="in_progress">Verification In Progress</option>
+                  <option value="findings_submitted">Submit Final Verification Findings</option>
+                </select>
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-medium text-emerald-100">Progress %</label>
+                <input
+                  type="number"
+                  min={0}
+                  max={100}
+                  className="input-field text-xs"
+                  value={teamProgressStatus === 'findings_submitted' ? 100 : teamProgressPercent}
+                  onChange={(e) => setTeamProgressPercent(Number(e.target.value))}
+                />
+              </div>
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-medium text-emerald-100">Site Findings &amp; Remarks *</label>
+              <textarea
+                rows={3}
+                required
+                minLength={5}
+                className="input-field text-xs"
+                value={teamFindingsSummary}
+                onChange={(e) => setTeamFindingsSummary(e.target.value)}
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-medium text-emerald-100">Site Evidence Photos</label>
+              <input
+                type="file"
+                multiple
+                accept="image/jpeg,image/png,image/webp"
+                className="input-field text-xs"
+                onChange={(e) => setVerifyPhotos(Array.from(e.target.files || []))}
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setTeamProgressModal(null)} className="btn-secondary">Cancel</button>
+              <button type="submit" disabled={submitting} className="btn-primary">
+                {submitting ? 'Saving...' : 'Submit Update'}
               </button>
             </div>
           </form>

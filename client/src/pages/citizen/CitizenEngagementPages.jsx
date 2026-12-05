@@ -1,117 +1,19 @@
 import { useEffect, useState } from 'react';
-import { BookmarkPlus, Trash2, Award, Trophy, Save } from 'lucide-react';
+import { Award, Trophy, Save } from 'lucide-react';
 import CitizenShell from './CitizenShell';
+import FrequentLocationsSection from '../../components/citizen/FrequentLocationsSection';
 import api from '../../services/api';
 import { useAuth } from '../../contexts/AuthContext';
 import { useToast } from '../../contexts/ToastContext';
 
-const MANGALORE_COORDS = {
-  Hampankatta: { lat: 12.8698, lng: 74.843 },
-  Kadri: { lat: 12.8856, lng: 74.856 },
-  Bejai: { lat: 12.8872, lng: 74.8415 },
-  Kankanady: { lat: 12.868, lng: 74.8615 },
-  Surathkal: { lat: 12.9912, lng: 74.7938 },
-  Derebail: { lat: 12.9052, lng: 74.8355 },
-  Kavoor: { lat: 12.9218, lng: 74.8551 },
-  Ullal: { lat: 12.8155, lng: 74.8572 },
-};
-
 export function FollowedLocationsPage() {
-  const toast = useToast();
-  const [locations, setLocations] = useState([]);
-  const [label, setLabel] = useState('');
-  const [locality, setLocality] = useState('Hampankatta');
-
-  const load = () => {
-    api.get('/followed-locations').then((res) => setLocations(res.data.data.locations || []));
-  };
-  useEffect(load, []);
-
-  const addLocation = async (e) => {
-    e.preventDefault();
-    const coords = MANGALORE_COORDS[locality] || MANGALORE_COORDS.Hampankatta;
-    try {
-      await api.post('/followed-locations', {
-        label: label || `${locality} Watch`,
-        locality,
-        latitude: coords.lat,
-        longitude: coords.lng,
-        radius_meters: 1500,
-      });
-      toast.success(`Now following ${locality}`);
-      setLabel('');
-      load();
-    } catch (err) {
-      toast.error(err.message);
-    }
-  };
-
-  const removeLocation = async (id) => {
-    await api.delete(`/followed-locations/${id}`);
-    toast.info('Removed followed location');
-    load();
-  };
-
+  const { profile } = useAuth();
   return (
     <CitizenShell
-      title="Followed Locations"
-      subtitle="Opt-in alerts for localities you commute through (no background location tracking)"
+      title="Frequent Locations"
+      subtitle="Opt-in proximity alerts (max 1,000m) for places you regularly visit — zero background tracking"
     >
-      <div className="grid gap-6 lg:grid-cols-3">
-        <form onSubmit={addLocation} className="card space-y-4 p-5">
-          <h3 className="text-base font-semibold text-charcoal">Follow a Mangalore Locality</h3>
-          <div>
-            <label className="mb-1 block text-xs font-medium text-stone-600">Custom Label</label>
-            <input
-              type="text"
-              className="input-field"
-              placeholder="e.g., School Route, Office Area"
-              value={label}
-              onChange={(e) => setLabel(e.target.value)}
-            />
-          </div>
-          <div>
-            <label className="mb-1 block text-xs font-medium text-stone-600">Locality</label>
-            <select className="input-field" value={locality} onChange={(e) => setLocality(e.target.value)}>
-              {Object.keys(MANGALORE_COORDS).map((loc) => (
-                <option key={loc} value={loc}>{loc}</option>
-              ))}
-            </select>
-          </div>
-          <button type="submit" className="btn-primary w-full">
-            <BookmarkPlus className="h-4 w-4" />
-            Follow Locality
-          </button>
-        </form>
-
-        <div className="card p-5 lg:col-span-2">
-          <h3 className="mb-4 text-base font-semibold text-charcoal">Your Followed Zones</h3>
-          {locations.length === 0 ? (
-            <p className="text-sm text-stone-500">No followed locations yet.</p>
-          ) : (
-            <div className="space-y-3">
-              {locations.map((loc) => (
-                <div key={loc.id} className="flex items-center justify-between rounded-lg border border-stone-200 p-3">
-                  <div>
-                    <p className="font-semibold text-charcoal">{loc.label}</p>
-                    <p className="text-xs text-stone-500">
-                      {loc.locality} • Radius: {loc.radius_meters}m
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => removeLocation(loc.id)}
-                    className="rounded-lg p-2 text-stone-400 hover:bg-rose-50 hover:text-rose-700"
-                    aria-label="Unfollow location"
-                  >
-                    <Trash2 className="h-4 w-4" />
-                  </button>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-      </div>
+      <FrequentLocationsSection userId={profile?.id} showOnboardingPrompt={false} />
     </CitizenShell>
   );
 }

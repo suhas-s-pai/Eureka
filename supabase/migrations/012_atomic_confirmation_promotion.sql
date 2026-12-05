@@ -77,3 +77,6 @@ BEGIN
         'under_analysis'::TEXT;
 END;
 $$ LANGUAGE plpgsql SECURITY DEFINER;
+
+REVOKE ALL ON FUNCTION public.promote_master_issue_if_confirmed(UUID, TIMESTAMPTZ) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.promote_master_issue_if_confirmed(UUID, TIMESTAMPTZ) TO service_role;

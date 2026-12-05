@@ -10,6 +10,10 @@ import { analyzeEvidence } from '../services/aiEvidenceService.js';
 import { assessMasterIssueRisk } from '../services/intelligenceEngine.js';
 import { logAudit } from '../services/auditService.js';
 import { findAndNotifyNearbyCitizens } from '../services/communityVerificationService.js';
+import {
+  createAndDispatchNotification,
+  notifyFollowedLocationCitizens,
+} from '../services/notificationService.js';
 import { resolveInfrastructureCategory } from '../services/categoryService.js';
 import {
   suggestResponsibleAuthority,
@@ -587,20 +591,34 @@ router.post('/', authenticate, upload.array('images', 5), async (req, res, next)
       });
     }
 
-    // 11. Create reporter notification & audit log
-    await supabaseAdmin.from('notifications').insert({
-      user_id: req.profile.id,
-      title: `Report ${report.report_code} Received`,
-      message: duplicateMatch
-        ? `Your report was consolidated into existing Master Issue ${duplicateMatch.masterIssue.issue_code} to strengthen evidence.`
-        : `Nearby citizens will now verify this issue. Once at least two citizens confirm it, it will be forwarded to the Government Department.`,
-      type: assessment?.is_emergency ? 'emergency' : 'verification',
-      related_issue_id: masterIssueId,
-      related_report_id: report.id,
-      metadata: {
-        action_url: '/citizen/my-reports',
+    // 10b. Notify citizens with saved frequent locations (<= 1 km, respecting preferences & dedupe)
+    if (targetMasterIssue) {
+      await notifyFollowedLocationCitizens({
+        masterIssue: targetMasterIssue,
+        report,
+        reporterId: req.profile.id,
+        categoryName: category.name,
+      });
+    }
+
+    // 11. Create reporter notification & dispatch push
+    await createAndDispatchNotification(
+      supabaseAdmin,
+      {
+        user_id: req.profile.id,
+        title: `Report ${report.report_code} Received`,
+        message: duplicateMatch
+          ? `Your report was consolidated into existing Master Issue ${duplicateMatch.masterIssue.issue_code} to strengthen evidence.`
+          : `Nearby citizens will now verify this issue. Once at least two citizens confirm it, it will be forwarded to the Government Department.`,
+        type: assessment?.is_emergency ? 'emergency' : 'verification',
+        related_issue_id: masterIssueId,
+        related_report_id: report.id,
+        metadata: {
+          action_url: '/citizen/my-reports',
+        },
       },
-    });
+      { fallbackType: 'verification' }
+    );
 
     const { error: routingPersistError } = await persistRoutingRecord(supabaseAdmin, {
       suggestion: routing,

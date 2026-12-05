@@ -53,10 +53,22 @@ export default function PortalLayout({ title, subtitle, navItems = [], badgeCoun
     fetchNotifs();
     const timer = setInterval(fetchNotifs, 30000);
     const onSync = () => fetchNotifs();
+    const onPushSync = (evt) => {
+      fetchNotifs();
+      const detail = evt?.detail;
+      if (detail?.title && !detail?.tapped) {
+        toast.info(`${detail.title}${detail.body ? `: ${detail.body}` : ''}`);
+      }
+      if (detail?.tapped && detail?.action_url) {
+        navigate(detail.action_url);
+      }
+    };
     window.addEventListener('kudla:community-verification-updated', onSync);
+    window.addEventListener('kudla:notifications-updated', onPushSync);
     return () => {
       clearInterval(timer);
       window.removeEventListener('kudla:community-verification-updated', onSync);
+      window.removeEventListener('kudla:notifications-updated', onPushSync);
     };
   }, [profile?.id, profile?.role]);
 

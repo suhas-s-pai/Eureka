@@ -177,12 +177,96 @@ export const repairVerificationSchema = z.object({
 });
 
 export const followedLocationSchema = z.object({
-  label: z.string().min(2).max(100),
-  locality: z.string().min(2).max(100),
-  ward: z.string().max(60).optional().nullable(),
-  latitude: z.coerce.number().min(12.5).max(13.5),
-  longitude: z.coerce.number().min(74.4).max(75.5),
-  radius_meters: z.coerce.number().int().min(200).max(5000).default(1000),
+  label: z.string().trim().min(2, 'Location label must be at least 2 characters').max(100),
+  locality: z.string().trim().min(2, 'Locality or area name is required').max(100),
+  ward: z.string().trim().max(60).optional().nullable(),
+  address: z.string().trim().max(240).optional().nullable(),
+  latitude: z.coerce.number().min(12.5, 'Latitude must be within Mangalore region (12.5 - 13.5)').max(13.5),
+  longitude: z.coerce.number().min(74.4, 'Longitude must be within Mangalore region (74.4 - 75.5)').max(75.5),
+  radius_meters: z
+    .coerce
+    .number()
+    .int()
+    .min(50, 'Radius must be between 50m and 1,000m')
+    .max(1000, 'Maximum proximity alert radius is 1,000m')
+    .default(1000),
+  notify_new_issues: z.boolean().optional().default(true),
+  notify_repairs: z.boolean().optional().default(true),
+});
+
+export const followedLocationUpdateSchema = z
+  .object({
+    label: z.string().trim().min(2).max(100).optional(),
+    locality: z.string().trim().min(2).max(100).optional(),
+    ward: z.string().trim().max(60).optional().nullable(),
+    address: z.string().trim().max(240).optional().nullable(),
+    latitude: z.coerce.number().min(12.5).max(13.5).optional(),
+    longitude: z.coerce.number().min(74.4).max(75.5).optional(),
+    radius_meters: z.coerce.number().int().min(50).max(1000).optional(),
+    notify_new_issues: z.boolean().optional(),
+    notify_repairs: z.boolean().optional(),
+  })
+  .refine((v) => Object.keys(v).length > 0, { message: 'Provide at least one field to update' });
+
+export const followedLocationBatchSchema = z.object({
+  locations: z.array(followedLocationSchema).min(1, 'Add at least one location').max(20),
+});
+
+export const deviceTokenSchema = z.object({
+  fcm_token: z.string().trim().min(20, 'Valid FCM registration token is required').max(4096),
+  platform: z.enum(['android', 'web', 'ios']).default('android'),
+  app_package_id: z.string().trim().max(160).optional().nullable(),
+  device_id: z.string().trim().max(255).optional().nullable(),
+  device_name: z.string().trim().max(255).optional().nullable(),
+});
+
+export const refreshDeviceTokenSchema = z.object({
+  old_token: z.string().trim().min(20).max(4096).optional().nullable(),
+  new_token: z.string().trim().min(20, 'Valid new FCM token is required').max(4096),
+  platform: z.enum(['android', 'web', 'ios']).default('android'),
+  app_package_id: z.string().trim().max(160).optional().nullable(),
+  device_id: z.string().trim().max(255).optional().nullable(),
+  device_name: z.string().trim().max(255).optional().nullable(),
+});
+
+export const proceedVerificationAssignSchema = z.object({
+  team_leader_id: z.string().uuid().optional().nullable(),
+  team_id: z.string().uuid().optional().nullable(),
+  required_workers: z.coerce.number().int().min(1).max(50).optional().nullable(),
+  reason: z.string().trim().min(5, 'Verification scope/instructions (min 5 chars) required').max(1500),
+  instructions: z.string().trim().max(2000).optional().nullable(),
+  deadline: z.string().optional().nullable(),
+  allow_reassignment: z.boolean().optional().default(false),
+  reassignment_reason: z.string().trim().max(1000).optional().nullable(),
+  save_pending: z.boolean().optional().default(false),
+});
+
+export const requestAdditionalInfoAssignSchema = z.object({
+  engineer_id: z.string().uuid().optional().nullable(),
+  requested_info_details: z
+    .string()
+    .trim()
+    .min(5, 'Please specify the additional information required (min 5 characters)')
+    .max(2000),
+  instructions: z.string().trim().max(2000).optional().nullable(),
+  deadline: z.string().optional().nullable(),
+  allow_reassignment: z.boolean().optional().default(false),
+  reassignment_reason: z.string().trim().max(1000).optional().nullable(),
+  save_pending: z.boolean().optional().default(false),
+});
+
+export const teamLeaderWorkersSchema = z.object({
+  assigned_worker_ids: z.array(z.string().uuid()).min(1, 'Select at least one active team worker'),
+  notes: z.string().trim().max(1000).optional().nullable(),
+});
+
+export const teamLeaderProgressSchema = z.object({
+  status: z.enum(['accepted', 'in_progress', 'findings_submitted']),
+  progress_percent: z.coerce.number().int().min(0).max(100).optional(),
+  findings_summary: z.string().trim().min(5, 'Verification remarks/findings (min 5 characters) required').max(3000),
+  latitude: z.coerce.number().min(-90).max(90).optional().nullable(),
+  longitude: z.coerce.number().min(-180).max(180).optional().nullable(),
+  gps_accuracy_meters: z.coerce.number().min(0).max(50000).optional().nullable(),
 });
 
 export const adminCreateUserSchema = z.object({

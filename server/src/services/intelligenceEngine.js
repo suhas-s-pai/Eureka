@@ -1,4 +1,5 @@
 import { supabaseAdmin } from '../config/supabase.js';
+import { createAndDispatchNotification } from './notificationService.js';
 
 const DEFAULT_WEIGHTS = {
   severity: 0.25,
@@ -491,12 +492,13 @@ export async function assessMasterIssueRisk(masterIssueId) {
         .in('role', ['government_admin', 'department_officer'])
         .eq('account_status', 'active');
       for (const off of officials || []) {
-        await supabaseAdmin.from('notifications').insert({
+        await createAndDispatchNotification(supabaseAdmin, {
           user_id: off.id,
           title: `Emergency Escalation: ${issue.issue_code}`,
           message: result.emergency_reason || `${issue.title} flagged for immediate government attention.`,
           type: 'emergency',
           related_issue_id: masterIssueId,
+          metadata: { action_url: '/gov/intelligence' },
         });
       }
     } catch {
