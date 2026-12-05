@@ -416,6 +416,44 @@ test('POST /api/reports 42703 missing-column fallback preserves community_verifi
   assert.equal(govBefore.json.data.issues[0].eligible_for_government_review, false);
 });
 
+test('POST /api/reports PGRST204 schema-cache fallback handles missing highway_corridor_id and preserves community_verification', async () => {
+  const mock = createReportFlowMock({
+    onInsert(table, payload) {
+      if (table === 'master_issues' && Object.prototype.hasOwnProperty.call(payload, 'highway_corridor_id')) {
+        return {
+          code: 'PGRST204',
+          message: "Could not find the 'highway_corridor_id' column of 'master_issues' in the schema cache",
+        };
+      }
+      if (table === 'reports' && Object.prototype.hasOwnProperty.call(payload, 'gps_accuracy_meters')) {
+        return {
+          code: 'PGRST204',
+          message: "Could not find the 'gps_accuracy_meters' column of 'reports' in the schema cache",
+        };
+      }
+      return null;
+    },
+  });
+  supabaseAdmin.from = mock.from;
+  supabaseAdmin.auth.getUser = mock.auth.getUser;
+  supabaseAdmin.rpc = mock.rpc;
+
+  const submit1 = await invokeApp('POST', '/api/reports', 'tok-c1', {
+    category_id: '33333333-3333-4333-8333-333333333301',
+    description: 'Deep pothole near Hampankatta signal causing two-wheeler skids',
+    severity_observation: 'high',
+    latitude: 12.8704,
+    longitude: 74.8436,
+    locality: 'Hampankatta',
+  });
+  assert.equal(submit1.status, 201);
+  assert.equal(mock.db.master_issues.length, 1);
+  assert.equal(mock.db.master_issues[0].status, 'community_verification');
+  assert.equal(mock.db.master_issues[0].verification_status, 'community_verification');
+  assert.equal(mock.db.master_issues[0].primary_reporter_id, 'aaaa0001-0000-4000-8000-000000000001');
+  assert.equal(submit1.json.data.report.status, 'community_verification');
+});
+
 test('POST /api/reports fails safely with 503 when master_issues rejects community_verification (23514)', async () => {
   const mock = createReportFlowMock({
     onInsert(table, payload) {

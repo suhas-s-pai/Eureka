@@ -33,6 +33,8 @@ const upload = multer({
   },
 });
 
+const isMissingColumnError = (err) => Boolean(err && (err.code === '42703' || err.code === 'PGRST204'));
+
 router.post('/', authenticate, upload.array('images', 5), async (req, res, next) => {
   try {
     console.info('[Reports] POST /api/reports received category_id:', req.body?.category_id);
@@ -137,9 +139,9 @@ router.post('/', authenticate, upload.array('images', 5), async (req, res, next)
         .select('*')
         .single();
 
-      // Fallback ONLY for missing optional columns (42703), strictly preserving community_verification status
-      if (issueErr && issueErr.code === '42703') {
-        const retry = await supabaseAdmin
+      // Fallback ONLY for missing optional columns (42703 / PGRST204), strictly preserving community_verification status
+      if (isMissingColumnError(issueErr)) {
+        const retryWithoutRoutingCols = await supabaseAdmin
           .from('master_issues')
           .insert({
             title: shortTitle,
@@ -149,22 +151,53 @@ router.post('/', authenticate, upload.array('images', 5), async (req, res, next)
             jurisdiction_id: matchedJurisdiction?.id || null,
             latitude: parsed.latitude,
             longitude: parsed.longitude,
+            gps_accuracy_meters: parsed.gps_accuracy_meters ?? null,
             address: parsed.address || null,
             locality: parsed.locality || matchedJurisdiction?.locality_names?.[0] || 'Mangalore',
             ward: parsed.ward || matchedJurisdiction?.code || matchedJurisdiction?.ward_number || null,
             status: 'community_verification',
             verification_status: 'community_verification',
+            primary_reporter_id: req.profile.id,
+            community_approval_count: 0,
+            community_rejection_count: 0,
+            community_verification_started_at: nowIso,
+            forwarded_to_government_at: null,
             report_count: 1,
             is_demo_data: false,
           })
           .select('*')
           .single();
-        createdIssue = retry.data;
-        issueErr = retry.error;
+        createdIssue = retryWithoutRoutingCols.data;
+        issueErr = retryWithoutRoutingCols.error;
+
+        if (isMissingColumnError(issueErr)) {
+          const minimalRetry = await supabaseAdmin
+            .from('master_issues')
+            .insert({
+              title: shortTitle,
+              description: parsed.description,
+              category_id: category.id,
+              department_id: routedDepartmentId,
+              jurisdiction_id: matchedJurisdiction?.id || null,
+              latitude: parsed.latitude,
+              longitude: parsed.longitude,
+              address: parsed.address || null,
+              locality: parsed.locality || matchedJurisdiction?.locality_names?.[0] || 'Mangalore',
+              ward: parsed.ward || matchedJurisdiction?.code || matchedJurisdiction?.ward_number || null,
+              status: 'community_verification',
+              verification_status: 'community_verification',
+              report_count: 1,
+              is_demo_data: false,
+            })
+            .select('*')
+            .single();
+          createdIssue = minimalRetry.data;
+          issueErr = minimalRetry.error;
+        }
       }
 
       if (issueErr) {
-        if (issueErr.code === '23514' || issueErr.code === '42703') {
+        if (issueErr.code === '23514' || isMissingColumnError(issueErr)) {
           return sendError(
             res,
             'Database schema does not support community_verification status or required confirmation fields. Cannot bypass the two-citizen confirmation rule.',
@@ -211,7 +244,7 @@ router.post('/', authenticate, upload.array('images', 5), async (req, res, next)
       .select('*')
       .single();
 
-    if (reportErr && reportErr.code === '42703') {
+    if (isMissingColumnError(reportErr)) {
       const retryRpt = await supabaseAdmin
         .from('reports')
         .insert({
@@ -240,7 +273,7 @@ router.post('/', authenticate, upload.array('images', 5), async (req, res, next)
     }
 
     if (reportErr) {
-      if (reportErr.code === '23514' || reportErr.code === '42703') {
+      if (reportErr.code === '23514' || isMissingColumnError(reportErr)) {
         return sendError(
           res,
           'Database schema does not support community_verification status or required fields for citizen reports. Cannot bypass the two-citizen confirmation rule.',
